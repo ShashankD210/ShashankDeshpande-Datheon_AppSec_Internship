@@ -1,0 +1,1345 @@
+From 240bc140305eb30c59756895868b89a66e0207e6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 16:53:37 +0530
+Subject: [PATCH 2/3] test: prove User A cannot read, change or delete User B's
+ records
+
+- Route tests per endpoint (401 / other user's id -> 403 / malformed id -> 400 / no leaks).
+- DAL, policy, scope, CSRF, crypto, log, throttle and middleware unit tests.
+- Integration suite on real Postgres (Testcontainers): two-user access, RLS, audit, lockout.
+- examples/vulnerable: exploit test showing the old handler leaking B's record vs the fix.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ni4dTp1Q4sT1vxweB9BESh
+---
+ .../admin/users/[id]/disable/route.test.ts    |  53 ++++
+ app/api/candidates/[id]/resume/route.test.ts  |  51 ++++
+ app/api/candidates/[id]/route.test.ts         | 181 +++++++++++++
+ app/api/candidates/route.test.ts              |  86 ++++++
+ examples/vulnerable/exploit.test.ts           |  61 +++++
+ examples/vulnerable/vulnerable-route.ts       |  19 ++
+ lib/crypto.test.ts                            |  33 +++
+ lib/csrf.test.ts                              |  27 ++
+ lib/dal/candidates.test.ts                    | 151 +++++++++++
+ lib/denial-rate-limit.test.ts                 |  41 +++
+ lib/log.test.ts                               |  23 ++
+ lib/policy.test.ts                            |  47 ++++
+ lib/scope.test.ts                             |  28 ++
+ middleware.test.ts                            |  41 +++
+ tests/helpers/route-test-utils.ts             |  48 ++++
+ tests/integration/bola.int.test.ts            | 245 ++++++++++++++++++
+ tests/stubs/server-only.ts                    |   3 +
+ vitest.config.ts                              |  17 ++
+ vitest.integration.config.ts                  |  19 ++
+ 19 files changed, 1174 insertions(+)
+ create mode 100644 app/api/admin/users/[id]/disable/route.test.ts
+ create mode 100644 app/api/candidates/[id]/resume/route.test.ts
+ create mode 100644 app/api/candidates/[id]/route.test.ts
+ create mode 100644 app/api/candidates/route.test.ts
+ create mode 100644 examples/vulnerable/exploit.test.ts
+ create mode 100644 examples/vulnerable/vulnerable-route.ts
+ create mode 100644 lib/crypto.test.ts
+ create mode 100644 lib/csrf.test.ts
+ create mode 100644 lib/dal/candidates.test.ts
+ create mode 100644 lib/denial-rate-limit.test.ts
+ create mode 100644 lib/log.test.ts
+ create mode 100644 lib/policy.test.ts
+ create mode 100644 lib/scope.test.ts
+ create mode 100644 middleware.test.ts
+ create mode 100644 tests/helpers/route-test-utils.ts
+ create mode 100644 tests/integration/bola.int.test.ts
+ create mode 100644 tests/stubs/server-only.ts
+ create mode 100644 vitest.config.ts
+ create mode 100644 vitest.integration.config.ts
+
+diff --git a/app/api/admin/users/[id]/disable/route.test.ts b/app/api/admin/users/[id]/disable/route.test.ts
+new file mode 100644
+index 0000000..be82a01
+--- /dev/null
++++ b/app/api/admin/users/[id]/disable/route.test.ts
+@@ -0,0 +1,53 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/users", () => ({ disableUser: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { disableUser } from "@/lib/dal/users";
++import { POST } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++const call = (id: string) => POST(req("POST", `/api/admin/users/${id}/disable`), ctx({ id }));
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("POST /api/admin/users/[id]/disable (function-level authorization)", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    expect((await call(OTHER_ID)).status).toBe(401);
++  });
++
++  it.each(["USER", "RECRUITER"] as const)("403 for role %s, and the DAL is never called", async (role: "USER" | "RECRUITER") => {
++    loginAs("x@example.com", role);
++    expect((await call(OTHER_ID)).status).toBe(403);
++    expect(disableUser).not.toHaveBeenCalled();
++  });
++
++  it("admins can disable another user", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("ok");
++    expect((await call(OTHER_ID)).status).toBe(204);
++    expect(disableUser).toHaveBeenCalledWith(expect.objectContaining({ role: "ADMIN" }), OTHER_ID);
++  });
++
++  it("admins cannot disable themselves", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("self");
++    expect((await call(USER_ID)).status).toBe(400);
++  });
++
++  it("404 for an unknown target (admins are allowed to learn this)", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("not_found");
++    expect((await call(OTHER_ID)).status).toBe(404);
++  });
++});
+diff --git a/app/api/candidates/[id]/resume/route.test.ts b/app/api/candidates/[id]/resume/route.test.ts
+new file mode 100644
+index 0000000..6c16605
+--- /dev/null
++++ b/app/api/candidates/[id]/resume/route.test.ts
+@@ -0,0 +1,51 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({ getResumeKey: vi.fn() }));
++vi.mock("@/lib/storage", () => ({ getSignedDownloadUrl: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { getResumeKey } from "@/lib/dal/candidates";
++import { getSignedDownloadUrl } from "@/lib/storage";
++import { GET } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates/[id]/resume", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}/resume`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(401);
++    expect(getSignedDownloadUrl).not.toHaveBeenCalled();
++  });
++
++  it("403 for someone else's resume, and no URL is ever signed", async () => {
++    loginAs("a@example.com");
++    mocked(getResumeKey).mockResolvedValue(null); // parent not in scope, or no resume
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}/resume`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++    expect(getSignedDownloadUrl).not.toHaveBeenCalled();
++  });
++
++  it("returns only a short-lived signed URL; the storage key never leaves the server", async () => {
++    loginAs("a@example.com");
++    mocked(getResumeKey).mockResolvedValue("resumes/secret-internal-key.pdf");
++    mocked(getSignedDownloadUrl).mockResolvedValue("https://bucket.example/signed?sig=abc");
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}/resume`), ctx({ id: USER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(200);
++    expect(getSignedDownloadUrl).toHaveBeenCalledWith("resumes/secret-internal-key.pdf", { expiresInSeconds: 60 });
++    expect(text).toContain("signed?sig=abc");
++    expect(text).not.toContain("secret-internal-key");
++  });
++});
+diff --git a/app/api/candidates/[id]/route.test.ts b/app/api/candidates/[id]/route.test.ts
+new file mode 100644
+index 0000000..09f67b4
+--- /dev/null
++++ b/app/api/candidates/[id]/route.test.ts
+@@ -0,0 +1,181 @@
++// Route-level behavior: authentication, id validation, 401/403/429 mapping, field-level rules,
++// CSRF, and that failures leak nothing. The DAL is mocked here; its scoping is covered in
++// lib/dal/candidates.test.ts and against a real database in tests/integration.
++
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({
++  getCandidate: vi.fn(),
++  updateCandidate: vi.fn(),
++  deleteCandidate: vi.fn(),
++}));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { getCandidate, updateCandidate, deleteCandidate } from "@/lib/dal/candidates";
++import { GET, PATCH, DELETE } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID, MISSING_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates/[id]", () => {
++  it("401 when unauthenticated, and never reaches the DAL", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("401 for a disabled account, even though its session is still valid", async () => {
++    loginAs("a@example.com", "USER", USER_ID, { disabled: true });
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("401 when the session email has no matching user row", async () => {
++    loginAs("ghost@example.com", "USER", USER_ID, { unknownUser: true });
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("passes the SESSION identity to the DAL, not anything from the request", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    await GET(
++      req("GET", `/api/candidates/${OTHER_ID}?userId=${OTHER_ID}&email=b@example.com`, {
++        headers: { "x-user-id": OTHER_ID },
++      }),
++      ctx({ id: OTHER_ID })
++    );
++    expect(getCandidate).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID, email: "a@example.com" }), OTHER_ID);
++  });
++
++  it("403 with a generic body when A requests B's record", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(403);
++    expect(text).not.toMatch(/prisma|candidate|select|where|stack|at \w+/i);
++  });
++
++  it("returns the same 403 for a nonexistent id (no enumeration oracle)", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    const res = await GET(req("GET", `/api/candidates/${MISSING_ID}`), ctx({ id: MISSING_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("400 on malformed ids before any DB call", async () => {
++    loginAs("a@example.com");
++    const res = await GET(req("GET", "/api/candidates/1%20OR%201=1"), ctx({ id: "1 OR 1=1" }));
++    expect(res.status).toBe(400);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("429 once the actor has been throttled for enumeration", async () => {
++    loginAs("a@example.com");
++    mocked(isBlocked).mockResolvedValue(true);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(429);
++    expect(res.headers.get("Retry-After")).toBe("60");
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("500 hides internals when the DAL throws", async () => {
++    loginAs("a@example.com");
++    vi.spyOn(console, "error").mockImplementation(() => {});
++    mocked(getCandidate).mockRejectedValue(
++      new Error('Invalid `prisma.candidate.findFirst()` invocation: column "ssn" does not exist')
++    );
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(500);
++    expect(text).not.toMatch(/ssn|prisma|column/i);
++  });
++});
++
++describe("PATCH /api/candidates/[id]", () => {
++  it("403 when the scoped update matches nothing (someone else's record)", async () => {
++    loginAs("a@example.com");
++    mocked(updateCandidate).mockResolvedValue(null);
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { fullName: "x" } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("400 on mass-assignment of unknown keys like ownerId", async () => {
++    loginAs("a@example.com");
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { ownerId: USER_ID } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(400);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when a candidate tries to set a recruiter-only field (status)", async () => {
++    loginAs("a@example.com", "USER");
++    const res = await PATCH(req("PATCH", `/api/candidates/${USER_ID}`, { body: { status: "OFFER" } }), ctx({ id: USER_ID }));
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when a recruiter tries to edit candidate-owned fields", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { fullName: "x" } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("recruiters may set status and notes", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    mocked(updateCandidate).mockResolvedValue({ id: OTHER_ID, status: "SCREENING" });
++    const res = await PATCH(
++      req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { status: "SCREENING", recruiterNotes: "strong" } }),
++      ctx({ id: OTHER_ID })
++    );
++    expect(res.status).toBe(200);
++    expect(updateCandidate).toHaveBeenCalledWith(
++      expect.objectContaining({ role: "RECRUITER" }),
++      OTHER_ID,
++      { status: "SCREENING", recruiterNotes: "strong" }
++    );
++  });
++
++  it("403 for a cross-site write (CSRF) before authentication or any DB work", async () => {
++    loginAs("a@example.com");
++    const res = await PATCH(
++      req("PATCH", `/api/candidates/${USER_ID}`, {
++        body: { fullName: "x" },
++        headers: { origin: "https://evil.example" },
++      }),
++      ctx({ id: USER_ID })
++    );
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++});
++
++describe("DELETE /api/candidates/[id]", () => {
++  it("403 when nothing was deleted (someone else's record)", async () => {
++    loginAs("a@example.com");
++    mocked(deleteCandidate).mockResolvedValue(false);
++    const res = await DELETE(req("DELETE", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("204 when the actor owns the record", async () => {
++    loginAs("a@example.com");
++    mocked(deleteCandidate).mockResolvedValue(true);
++    const res = await DELETE(req("DELETE", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(204);
++  });
++});
+diff --git a/app/api/candidates/route.test.ts b/app/api/candidates/route.test.ts
+new file mode 100644
+index 0000000..b73c80b
+--- /dev/null
++++ b/app/api/candidates/route.test.ts
+@@ -0,0 +1,86 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({ listCandidates: vi.fn(), createCandidate: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { listCandidates, createCandidate } from "@/lib/dal/candidates";
++import { GET, POST } from "./route";
++import { loginAs, req, ctx, USER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", "/api/candidates"), ctx());
++    expect(res.status).toBe(401);
++    expect(listCandidates).not.toHaveBeenCalled();
++  });
++
++  it("lists through the DAL as the session actor, with a default page size", async () => {
++    loginAs("a@example.com");
++    mocked(listCandidates).mockResolvedValue({ items: [], nextCursor: null });
++    const res = await GET(req("GET", "/api/candidates"), ctx());
++    expect(res.status).toBe(200);
++    expect(listCandidates).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID }), { limit: 25 });
++  });
++
++  it("rejects page sizes above the cap (no 'dump everything')", async () => {
++    loginAs("a@example.com");
++    const res = await GET(req("GET", "/api/candidates?limit=1000"), ctx());
++    expect(res.status).toBe(400);
++    expect(listCandidates).not.toHaveBeenCalled();
++  });
++
++  it("rejects unknown status filters and malformed cursors", async () => {
++    loginAs("a@example.com");
++    expect((await GET(req("GET", "/api/candidates?status=HACKED"), ctx())).status).toBe(400);
++    expect((await GET(req("GET", "/api/candidates?cursor=not-a-uuid"), ctx())).status).toBe(400);
++  });
++});
++
++describe("POST /api/candidates", () => {
++  it("creates through the DAL; ownership is not taken from the body", async () => {
++    loginAs("a@example.com");
++    mocked(createCandidate).mockResolvedValue({ id: USER_ID, fullName: "Asha" });
++    const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha" } }), ctx());
++    expect(res.status).toBe(201);
++    expect(createCandidate).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID }), { fullName: "Asha" });
++  });
++
++  it("400 when the body tries to set ownerId, email or status", async () => {
++    loginAs("a@example.com");
++    for (const extra of [{ ownerId: "x" }, { email: "b@example.com" }, { status: "OFFER" }]) {
++      const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha", ...extra } }), ctx());
++      expect(res.status).toBe(400);
++    }
++    expect(createCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when the role may not create candidates", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    mocked(createCandidate).mockResolvedValue(null);
++    const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha" } }), ctx());
++    expect(res.status).toBe(403);
++  });
++
++  it("403 for a cross-site POST", async () => {
++    loginAs("a@example.com");
++    const res = await POST(
++      req("POST", "/api/candidates", { body: { fullName: "Asha" }, headers: { "sec-fetch-site": "cross-site" } }),
++      ctx()
++    );
++    expect(res.status).toBe(403);
++    expect(createCandidate).not.toHaveBeenCalled();
++  });
++});
+diff --git a/examples/vulnerable/exploit.test.ts b/examples/vulnerable/exploit.test.ts
+new file mode 100644
+index 0000000..29a77bc
+--- /dev/null
++++ b/examples/vulnerable/exploit.test.ts
+@@ -0,0 +1,61 @@
++// Side by side: the vulnerable handler leaks user B's record to user A; the real data-access
++// layer, running against the same data, does not. The fake DB below applies simple `where`
++// filters (id / ownerId), so the real scopeCandidates() output is what decides the outcome.
++
++import { describe, it, expect, vi } from "vitest";
++
++type Row = { id: string; ownerId: string; fullName: string; email: string; phone: string | null; status: string; updatedAt: Date; resumeKey: string };
++
++const { rows, tx } = vi.hoisted(() => {
++  const rows: Row[] = [
++    { id: "cand-A", ownerId: "user-A", fullName: "Asha (A)", email: "a@example.com", phone: null, status: "NEW", updatedAt: new Date(), resumeKey: "k-a" },
++    { id: "cand-B", ownerId: "user-B", fullName: "Bharat (B)", email: "b@example.com", phone: "999", status: "NEW", updatedAt: new Date(), resumeKey: "k-b" },
++  ];
++  const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
++    Object.entries(where).every(([k, v]) => row[k] === v);
++  const tx = {
++    $queryRaw: async () => [],
++    candidate: {
++      findUnique: async ({ where }: { where: Record<string, unknown> }) => rows.find((r) => matches(r, where)) ?? null,
++      findFirst: async ({ where, select }: { where: Record<string, unknown>; select: Record<string, boolean> }) => {
++        const row = rows.find((r) => matches(r, where));
++        if (!row) return null;
++        return Object.fromEntries(Object.keys(select).map((k) => [k, (row as Record<string, unknown>)[k]]));
++      },
++    },
++  };
++  return { rows, tx };
++});
++vi.mock("@/lib/prisma", () => ({
++  prisma: { $transaction: (cb: (t: typeof tx) => unknown) => cb(tx) },
++}));
++
++import { vulnerableGet } from "./vulnerable-route";
++import { getCandidate } from "@/lib/dal/candidates";
++
++const userA = { id: "user-A", email: "a@example.com", role: "USER" } as const;
++
++describe("BOLA: vulnerable vs fixed", () => {
++  it("VULNERABLE: user A reads user B's record just by changing the id", async () => {
++    const res = await vulnerableGet(tx, "cand-B");
++    const body = await res.json();
++    expect(body.fullName).toBe("Bharat (B)");
++    expect(body.email).toBe("b@example.com");
++    expect(body.resumeKey).toBe("k-b"); // internal field leaked too
++  });
++
++  it("FIXED: the same request through the DAL returns nothing for user A", async () => {
++    expect(await getCandidate(userA, "cand-B")).toBeNull();
++  });
++
++  it("FIXED: user A still reads their own record, without internal fields", async () => {
++    const own = await getCandidate(userA, "cand-A");
++    expect(own).toMatchObject({ id: "cand-A", fullName: "Asha (A)" });
++    expect(own).not.toHaveProperty("resumeKey");
++    expect(own).not.toHaveProperty("ownerId");
++  });
++
++  it("sanity: both records exist", () => {
++    expect(rows).toHaveLength(2);
++  });
++});
+diff --git a/examples/vulnerable/vulnerable-route.ts b/examples/vulnerable/vulnerable-route.ts
+new file mode 100644
+index 0000000..bc92c5a
+--- /dev/null
++++ b/examples/vulnerable/vulnerable-route.ts
+@@ -0,0 +1,19 @@
++// ============================================================================
++// INTENTIONALLY VULNERABLE: a counter-example for teaching and for the exploit test.
++// Never import this from app/ or lib/. It exists only so you can SEE the bug the rest of
++// the repository fixes.
++//
++// What's wrong, in one handler:
++//   - no authentication: it never asks who is calling
++//   - no ownership check: any id returns any record
++//   - returns the whole row, including internal fields
++// ============================================================================
++
++type Db = {
++  candidate: { findUnique(args: { where: { id: string } }): Promise<unknown> };
++};
++
++export async function vulnerableGet(db: Db, id: string): Promise<Response> {
++  const candidate = await db.candidate.findUnique({ where: { id } });
++  return Response.json(candidate);
++}
+diff --git a/lib/crypto.test.ts b/lib/crypto.test.ts
+new file mode 100644
+index 0000000..ff3388c
+--- /dev/null
++++ b/lib/crypto.test.ts
+@@ -0,0 +1,33 @@
++import { describe, it, expect, beforeAll } from "vitest";
++import { encryptField, decryptField } from "./crypto";
++
++beforeAll(() => {
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString("base64");
++});
++
++describe("field encryption", () => {
++  it("round-trips and never stores plaintext", () => {
++    const stored = encryptField("confidential note");
++    expect(stored).not.toContain("confidential");
++    expect(decryptField(stored)).toBe("confidential note");
++  });
++
++  it("uses a fresh IV each time", () => {
++    expect(encryptField("same")).not.toBe(encryptField("same"));
++  });
++
++  it("detects tampering", () => {
++    const parts = encryptField("hello").split(":");
++    parts[3] = Buffer.from("tampered").toString("base64");
++    expect(() => decryptField(parts.join(":"))).toThrow();
++  });
++
++  it("rejects unknown formats and a missing/short key", () => {
++    expect(() => decryptField("plaintext")).toThrow(/format/);
++    process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(8).toString("base64");
++    expect(() => encryptField("x")).toThrow(/32 bytes/);
++    delete process.env.FIELD_ENCRYPTION_KEY;
++    expect(() => encryptField("x")).toThrow(/not set/);
++    process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString("base64");
++  });
++});
+diff --git a/lib/csrf.test.ts b/lib/csrf.test.ts
+new file mode 100644
+index 0000000..cfdf840
+--- /dev/null
++++ b/lib/csrf.test.ts
+@@ -0,0 +1,27 @@
++import { describe, it, expect } from "vitest";
++import { isCrossSiteWrite } from "./csrf";
++
++const r = (method: string, headers: Record<string, string> = {}) =>
++  new Request("http://localhost/api/x", { method, headers: { host: "localhost", ...headers } });
++
++describe("isCrossSiteWrite", () => {
++  it("never blocks safe methods", () => {
++    expect(isCrossSiteWrite(r("GET", { origin: "https://evil.example" }))).toBe(false);
++    expect(isCrossSiteWrite(r("HEAD"))).toBe(false);
++  });
++
++  it("allows same-origin writes", () => {
++    expect(isCrossSiteWrite(r("POST", { origin: "http://localhost" }))).toBe(false);
++  });
++
++  it("blocks writes whose Origin is another site", () => {
++    expect(isCrossSiteWrite(r("POST", { origin: "https://evil.example" }))).toBe(true);
++    expect(isCrossSiteWrite(r("DELETE", { origin: "https://localhost.evil.example" }))).toBe(true);
++  });
++
++  it("without Origin, blocks Sec-Fetch-Site: cross-site but allows same-origin and non-browser clients", () => {
++    expect(isCrossSiteWrite(r("PATCH", { "sec-fetch-site": "cross-site" }))).toBe(true);
++    expect(isCrossSiteWrite(r("PATCH", { "sec-fetch-site": "same-origin" }))).toBe(false);
++    expect(isCrossSiteWrite(r("PATCH"))).toBe(false);
++  });
++});
+diff --git a/lib/dal/candidates.test.ts b/lib/dal/candidates.test.ts
+new file mode 100644
+index 0000000..fb47bad
+--- /dev/null
++++ b/lib/dal/candidates.test.ts
+@@ -0,0 +1,151 @@
++// DAL unit tests: the query is scoped to the actor, runs inside an actor-aware transaction,
++// returns role-appropriate fields, and encrypts/decrypts internal notes.
++
++import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
++
++const { tx } = vi.hoisted(() => ({
++  tx: {
++    $queryRaw: vi.fn(),
++    candidate: {
++      findFirst: vi.fn(),
++      findMany: vi.fn(),
++      create: vi.fn(),
++      updateMany: vi.fn(),
++      deleteMany: vi.fn(),
++    },
++  },
++}));
++vi.mock("@/lib/prisma", () => ({ prisma: { $transaction: vi.fn() } }));
++
++import { prisma } from "@/lib/prisma";
++import {
++  getCandidate,
++  listCandidates,
++  createCandidate,
++  updateCandidate,
++  deleteCandidate,
++  getResumeKey,
++} from "./candidates";
++
++const USER = { id: "u-1", email: "u@example.com", role: "USER" } as const;
++const RECRUITER = { id: "r-1", email: "r@example.com", role: "RECRUITER" } as const;
++const ADMIN = { id: "a-1", email: "a@example.com", role: "ADMIN" } as const;
++const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeAll(() => {
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
++});
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  m(prisma.$transaction).mockImplementation((cb: (t: typeof tx) => unknown) => cb(tx));
++});
++
++describe("actor-aware transaction (RLS wiring)", () => {
++  it("sets app.user_id / app.role before any query runs", async () => {
++    m(tx.candidate.findFirst).mockResolvedValue(null);
++    await getCandidate(USER, "c-1");
++    const [, ...values] = m(tx.$queryRaw).mock.calls[0];
++    expect(values).toEqual([USER.id, USER.role]);
++    expect(m(tx.$queryRaw).mock.invocationCallOrder[0]).toBeLessThan(
++      m(tx.candidate.findFirst).mock.invocationCallOrder[0]
++    );
++  });
++});
++
++describe("object-level scoping", () => {
++  beforeEach(() => {
++    m(tx.candidate.findFirst).mockResolvedValue(null);
++    m(tx.candidate.updateMany).mockResolvedValue({ count: 0 });
++    m(tx.candidate.deleteMany).mockResolvedValue({ count: 0 });
++    m(tx.candidate.findMany).mockResolvedValue([]);
++  });
++
++  it("USER: id AND ownerId", async () => {
++    await getCandidate(USER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++  });
++
++  it("RECRUITER: only assigned candidates", async () => {
++    await getCandidate(RECRUITER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({
++      id: "c-1",
++      recruiters: { some: { userId: "r-1" } },
++    });
++  });
++
++  it("ADMIN: unscoped", async () => {
++    await getCandidate(ADMIN, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1" });
++  });
++
++  it("lists, updates, deletes and resume lookups are scoped too", async () => {
++    await listCandidates(USER, { limit: 10, status: "NEW" });
++    await updateCandidate(USER, "c-1", { fullName: "x" });
++    await deleteCandidate(USER, "c-1");
++    await getResumeKey(USER, "c-1");
++    expect(m(tx.candidate.findMany).mock.calls[0][0].where).toEqual({ status: "NEW", ownerId: "u-1" });
++    expect(m(tx.candidate.updateMany).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++    expect(m(tx.candidate.deleteMany).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++  });
++
++  it("a filter can narrow but never widen the scope (client cannot override ownerId)", async () => {
++    await listCandidates(USER, { limit: 10 });
++    expect(m(tx.candidate.findMany).mock.calls[0][0].where).toEqual({ ownerId: "u-1" });
++  });
++
++  it("returns null / false when nothing matched", async () => {
++    expect(await getCandidate(USER, "c-1")).toBeNull();
++    expect(await updateCandidate(USER, "c-1", { fullName: "x" })).toBeNull();
++    expect(await deleteCandidate(USER, "c-1")).toBe(false);
++    expect(await getResumeKey(USER, "c-1")).toBeNull();
++  });
++});
++
++describe("function-level checks short-circuit before touching the database", () => {
++  it("recruiters cannot create or delete", async () => {
++    expect(await createCandidate(RECRUITER, { fullName: "x" })).toBeNull();
++    expect(await deleteCandidate(RECRUITER, "c-1")).toBe(false);
++    expect(prisma.$transaction).not.toHaveBeenCalled();
++  });
++});
++
++describe("create stamps ownership from the actor", () => {
++  it("uses the session's id and email", async () => {
++    m(tx.candidate.create).mockResolvedValue({ id: "c-9", fullName: "Asha", email: USER.email, phone: null, status: "NEW", updatedAt: new Date() });
++    await createCandidate(USER, { fullName: "Asha" });
++    expect(m(tx.candidate.create).mock.calls[0][0].data).toEqual({
++      fullName: "Asha",
++      email: "u@example.com",
++      ownerId: "u-1",
++    });
++  });
++});
++
++describe("property-level visibility and encryption", () => {
++  const baseRow = { id: "c-1", fullName: "Asha", email: "x@example.com", phone: null, status: "NEW", updatedAt: new Date() };
++
++  it("USER never selects recruiterNotes", async () => {
++    m(tx.candidate.findFirst).mockResolvedValue(baseRow);
++    const view = await getCandidate(USER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].select).not.toHaveProperty("recruiterNotes");
++    expect(view).not.toHaveProperty("recruiterNotes");
++  });
++
++  it("RECRUITER selects recruiterNotes, stored encrypted, returned decrypted", async () => {
++    m(tx.candidate.updateMany).mockResolvedValue({ count: 1 });
++    m(tx.candidate.findFirst).mockImplementation(async () => ({
++      ...baseRow,
++      recruiterNotes: m(tx.candidate.updateMany).mock.calls[0][0].data.recruiterNotes,
++    }));
++
++    const view = await updateCandidate(RECRUITER, "c-1", { recruiterNotes: "strong communicator" });
++
++    const stored = m(tx.candidate.updateMany).mock.calls[0][0].data.recruiterNotes as string;
++    expect(stored.startsWith("v1:")).toBe(true);
++    expect(stored).not.toContain("strong communicator");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].select).toHaveProperty("recruiterNotes");
++    expect(view).toMatchObject({ recruiterNotes: "strong communicator" });
++  });
++});
+diff --git a/lib/denial-rate-limit.test.ts b/lib/denial-rate-limit.test.ts
+new file mode 100644
+index 0000000..27a5838
+--- /dev/null
++++ b/lib/denial-rate-limit.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/log", () => ({ logEvent: vi.fn(), errorFields: () => ({}) }));
++vi.mock("@/lib/alert", () => ({ notifySecurity: vi.fn() }));
++
++import { recordDenial, isBlocked, __resetDenialStoreForTests } from "./denial-rate-limit";
++import { notifySecurity } from "@/lib/alert";
++
++beforeEach(() => {
++  delete process.env.UPSTASH_REDIS_REST_URL;
++  delete process.env.UPSTASH_REDIS_REST_TOKEN;
++  __resetDenialStoreForTests();
++  vi.clearAllMocks();
++});
++
++describe("denial throttle (in-memory store)", () => {
++  it("is not blocked at first", async () => {
++    expect(await isBlocked("actor-1")).toBe(false);
++  });
++
++  it("blocks an actor after too many denials and alerts exactly once at the threshold", async () => {
++    for (let i = 0; i < 25; i++) await recordDenial("actor-1");
++    expect(await isBlocked("actor-1")).toBe(true);
++    expect(notifySecurity).toHaveBeenCalledTimes(1);
++  });
++
++  it("counts actors independently", async () => {
++    for (let i = 0; i < 25; i++) await recordDenial("actor-1");
++    expect(await isBlocked("actor-2")).toBe(false);
++  });
++
++  it("fails open when the shared store is unreachable", async () => {
++    process.env.UPSTASH_REDIS_REST_URL = "http://127.0.0.1:9";
++    process.env.UPSTASH_REDIS_REST_TOKEN = "x";
++    __resetDenialStoreForTests();
++    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
++    expect(await recordDenial("actor-1")).toEqual({ blocked: false });
++    expect(await isBlocked("actor-1")).toBe(false);
++    vi.unstubAllGlobals();
++  });
++});
+diff --git a/lib/log.test.ts b/lib/log.test.ts
+new file mode 100644
+index 0000000..d2afc77
+--- /dev/null
++++ b/lib/log.test.ts
+@@ -0,0 +1,23 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++import { logEvent } from "./log";
++
++describe("logEvent() redaction", () => {
++  beforeEach(() => vi.resetAllMocks());
++
++  it("redacts sensitive keys and email addresses inside strings and nested objects", () => {
++    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
++    logEvent("warn", "demo", {
++      actorId: "u-1",
++      email: "secret@example.com",
++      phone: "9999999999",
++      recruiterNotes: "private",
++      note: "contact x@y.com please",
++      nested: { token: "abc", fine: "ok", list: ["a@b.co"] },
++    });
++    const line = String(spy.mock.calls[0][0]);
++    expect(line).not.toMatch(/secret@example|9999999999|private|x@y\.com|abc|a@b\.co/);
++    const parsed = JSON.parse(line);
++    expect(parsed).toMatchObject({ level: "warn", event: "demo", actorId: "u-1" });
++    expect(parsed.nested.fine).toBe("ok");
++  });
++});
+diff --git a/lib/policy.test.ts b/lib/policy.test.ts
+new file mode 100644
+index 0000000..a820ae1
+--- /dev/null
++++ b/lib/policy.test.ts
+@@ -0,0 +1,47 @@
++import { describe, it, expect } from "vitest";
++import { can, forbiddenCandidateFields, candidatePatchSchema } from "./policy";
++
++describe("can() action matrix (function-level)", () => {
++  it("only admins may disable users", () => {
++    expect(can({ role: "ADMIN" }, "user:disable")).toBe(true);
++    expect(can({ role: "RECRUITER" }, "user:disable")).toBe(false);
++    expect(can({ role: "USER" }, "user:disable")).toBe(false);
++  });
++
++  it("internal notes are hidden from the candidate", () => {
++    expect(can({ role: "USER" }, "candidate:read_notes")).toBe(false);
++    expect(can({ role: "RECRUITER" }, "candidate:read_notes")).toBe(true);
++  });
++
++  it("recruiters cannot create or delete candidates", () => {
++    expect(can({ role: "RECRUITER" }, "candidate:create")).toBe(false);
++    expect(can({ role: "RECRUITER" }, "candidate:delete")).toBe(false);
++  });
++});
++
++describe("forbiddenCandidateFields() (property-level writes)", () => {
++  it("candidates may edit only name and phone", () => {
++    expect(forbiddenCandidateFields({ role: "USER" }, ["fullName", "phone"])).toEqual([]);
++    expect(forbiddenCandidateFields({ role: "USER" }, ["fullName", "status", "recruiterNotes"])).toEqual(["status", "recruiterNotes"]);
++  });
++
++  it("recruiters may edit only status and notes", () => {
++    expect(forbiddenCandidateFields({ role: "RECRUITER" }, ["status", "recruiterNotes"])).toEqual([]);
++    expect(forbiddenCandidateFields({ role: "RECRUITER" }, ["fullName"])).toEqual(["fullName"]);
++  });
++});
++
++describe("candidatePatchSchema (strict)", () => {
++  it("rejects keys that no role may write", () => {
++    for (const bad of [{ ownerId: "x" }, { id: "x" }, { role: "ADMIN" }, { email: "a@b.c" }, { resumeKey: "k" }]) {
++      expect(candidatePatchSchema.safeParse(bad).success).toBe(false);
++    }
++  });
++
++  it("rejects invalid values and accepts valid partial updates", () => {
++    expect(candidatePatchSchema.safeParse({ status: "HIRED" }).success).toBe(false);
++    expect(candidatePatchSchema.safeParse({ fullName: "" }).success).toBe(false);
++    expect(candidatePatchSchema.safeParse({ fullName: "Asha" }).success).toBe(true);
++    expect(candidatePatchSchema.safeParse({}).success).toBe(true);
++  });
++});
+diff --git a/lib/scope.test.ts b/lib/scope.test.ts
+new file mode 100644
+index 0000000..d4eae60
+--- /dev/null
++++ b/lib/scope.test.ts
+@@ -0,0 +1,28 @@
++import { describe, it, expect } from "vitest";
++import { scopeCandidates } from "./scope";
++
++describe("scopeCandidates()", () => {
++  it("USER: always adds ownerId, and a caller-supplied ownerId filter cannot win", () => {
++    expect(scopeCandidates({ id: "u1", role: "USER" }, { id: "c1" })).toEqual({ id: "c1", ownerId: "u1" });
++    // even if a filter tried to name another owner, the actor's id overwrites it
++    expect(scopeCandidates({ id: "u1", role: "USER" }, { ownerId: "someone-else" })).toEqual({ ownerId: "u1" });
++  });
++
++  it("RECRUITER: restricted to assigned candidates", () => {
++    expect(scopeCandidates({ id: "r1", role: "RECRUITER" }, { id: "c1" })).toEqual({
++      id: "c1",
++      recruiters: { some: { userId: "r1" } },
++    });
++  });
++
++  it("ADMIN: unrestricted, filters pass through", () => {
++    expect(scopeCandidates({ id: "a1", role: "ADMIN" }, { id: "c1" })).toEqual({ id: "c1" });
++    expect(scopeCandidates({ id: "a1", role: "ADMIN" })).toEqual({});
++  });
++
++  it("does not mutate the caller's filter object", () => {
++    const filter = { id: "c1" };
++    scopeCandidates({ id: "u1", role: "USER" }, filter);
++    expect(filter).toEqual({ id: "c1" });
++  });
++});
+diff --git a/middleware.test.ts b/middleware.test.ts
+new file mode 100644
+index 0000000..78fb53b
+--- /dev/null
++++ b/middleware.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("next-auth/jwt", () => ({ getToken: vi.fn() }));
++
++import { getToken } from "next-auth/jwt";
++import { NextRequest } from "next/server";
++import { middleware, config } from "./middleware";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++const call = (path: string) => middleware(new NextRequest(`http://localhost${path}`));
++
++beforeEach(() => vi.resetAllMocks());
++
++describe("edge middleware (first gate only, not authorization)", () => {
++  it("401s unauthenticated /api calls with a generic body and security headers", async () => {
++    mocked(getToken).mockResolvedValue(null);
++    const res = await call("/api/candidates");
++    expect(res.status).toBe(401);
++    expect(await res.text()).not.toMatch(/prisma|stack|candidate/i);
++    expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
++    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
++    expect(res.headers.get("WWW-Authenticate")).toBe("Bearer");
++  });
++
++  it("lets signed-in callers through, still adding headers", async () => {
++    mocked(getToken).mockResolvedValue({ email: "a@example.com" });
++    const res = await call("/api/candidates");
++    expect(res.status).toBe(200);
++    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
++  });
++
++  it("keeps the auth and health endpoints public", async () => {
++    mocked(getToken).mockResolvedValue(null);
++    expect((await call("/api/auth/signin")).status).toBe(200);
++    expect((await call("/api/health")).status).toBe(200);
++  });
++
++  it("only runs on API routes", () => {
++    expect(config.matcher).toEqual(["/api/:path*"]);
++  });
++});
+diff --git a/tests/helpers/route-test-utils.ts b/tests/helpers/route-test-utils.ts
+new file mode 100644
+index 0000000..aeba7ff
+--- /dev/null
++++ b/tests/helpers/route-test-utils.ts
+@@ -0,0 +1,48 @@
++// Shared helpers for route tests. Each test file must still declare its own vi.mock(...) calls
++// for "next-auth/next", "@/lib/auth-options", "@/lib/prisma", "@/lib/audit" and
++// "@/lib/denial-rate-limit"; these helpers pick up those mocks.
++
++import { vi } from "vitest";
++import { NextRequest } from "next/server";
++import { getServerSession } from "next-auth/next";
++import { prisma } from "@/lib/prisma";
++
++export const USER_ID = "11111111-1111-4111-8111-111111111111";
++export const OTHER_ID = "22222222-2222-4222-8222-222222222222"; // somebody else's record
++export const MISSING_ID = "33333333-3333-4333-8333-333333333333";
++
++type MockFn = ReturnType<typeof vi.fn>;
++
++/**
++ * Simulate a signed-in caller. `email = null` means no session at all.
++ * opts.disabled: the user row exists but the account is disabled.
++ * opts.unknownUser: the session is valid but there is no matching user row.
++ */
++export function loginAs(
++  email: string | null,
++  role: "USER" | "RECRUITER" | "ADMIN" = "USER",
++  id: string = USER_ID,
++  opts: { disabled?: boolean; unknownUser?: boolean } = {}
++) {
++  (getServerSession as unknown as MockFn).mockResolvedValue(email ? { user: { email } } : null);
++  (prisma.user.findUnique as unknown as MockFn).mockResolvedValue(
++    email && !opts.unknownUser ? { id, email, role, disabled: opts.disabled ?? false } : null
++  );
++}
++
++export function req(
++  method: string,
++  path: string,
++  opts: { body?: unknown; headers?: Record<string, string> } = {}
++) {
++  return new NextRequest(`http://localhost${path}`, {
++    method,
++    headers: {
++      ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
++      ...opts.headers,
++    },
++    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
++  });
++}
++
++export const ctx = (params: Record<string, string> = {}) => ({ params: Promise.resolve(params) });
+diff --git a/tests/integration/bola.int.test.ts b/tests/integration/bola.int.test.ts
+new file mode 100644
+index 0000000..2611310
+--- /dev/null
++++ b/tests/integration/bola.int.test.ts
+@@ -0,0 +1,245 @@
++// Integration tests against a REAL Postgres (Testcontainers): real schema, real RLS policies,
++// real least-privilege role. Requires Docker.   Run: npm run test:integration
++//
++// What this proves that mocked tests can't:
++//   - the scoped queries return/affect the right rows,
++//   - RLS independently blocks cross-user access (and fails closed with no actor set),
++//   - recruiterNotes are stored encrypted,
++//   - a disabled user is locked out on the next request.
++
++import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
++import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
++import { Client } from "pg";
++import { execSync } from "node:child_process";
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { NextRequest } from "next/server";
++
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++
++const A = "11111111-1111-4111-8111-111111111111"; // candidate user A
++const B = "22222222-2222-4222-8222-222222222222"; // candidate user B
++const R = "33333333-3333-4333-8333-333333333333"; // recruiter assigned to B's candidate only
++const ADM = "44444444-4444-4444-8444-444444444444"; // admin
++const CA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // A's candidate record
++const CB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // B's candidate record
++
++const root = path.resolve(__dirname, "../..");
++
++let container: StartedPostgreSqlContainer;
++let admin: Client; // superuser connection: seeding and ground-truth checks
++let appUrl: string;
++let getServerSession: ReturnType<typeof vi.fn>;
++let idRoute: typeof import("@/app/api/candidates/[id]/route");
++let listRoute: typeof import("@/app/api/candidates/route");
++let disableRoute: typeof import("@/app/api/admin/users/[id]/disable/route");
++
++const login = (email: string) => getServerSession.mockResolvedValue({ user: { email } });
++const call = (method: string, url: string, body?: unknown) =>
++  new NextRequest(`http://localhost${url}`, {
++    method,
++    headers: body ? { "content-type": "application/json" } : undefined,
++    body: body ? JSON.stringify(body) : undefined,
++  });
++const idCtx = (id: string) => ({ params: Promise.resolve({ id }) });
++
++beforeAll(async () => {
++  container = await new PostgreSqlContainer("postgres:16-alpine").start();
++  const adminUrl = container.getConnectionUri();
++
++  // 1) schema (as the owner/superuser)
++  execSync("npx prisma db push --skip-generate --accept-data-loss", {
++    cwd: root,
++    env: { ...process.env, DATABASE_URL: adminUrl },
++    stdio: "inherit",
++  });
++
++  // 2) least-privilege role + RLS policies, exactly the files the repo ships
++  admin = new Client({ connectionString: adminUrl });
++  await admin.connect();
++  await admin.query(readFileSync(path.join(root, "prisma/app-role.sql"), "utf8"));
++  await admin.query(readFileSync(path.join(root, "prisma/rls.sql"), "utf8"));
++  await admin.query(`ALTER ROLE app_user PASSWORD 'app_pw'`);
++
++  // 3) seed (superuser bypasses RLS)
++  await admin.query(`
++    INSERT INTO "User"(id, email, role) VALUES
++      ('${A}',   'a@example.com',     'USER'),
++      ('${B}',   'b@example.com',     'USER'),
++      ('${R}',   'r@example.com',     'RECRUITER'),
++      ('${ADM}', 'admin@example.com', 'ADMIN');
++    INSERT INTO "Candidate"(id, "ownerId", "fullName", email, status, "updatedAt") VALUES
++      ('${CA}', '${A}', 'Asha (A)',   'a@example.com', 'NEW', now()),
++      ('${CB}', '${B}', 'Bharat (B)', 'b@example.com', 'NEW', now());
++    INSERT INTO "CandidateRecruiter"("candidateId", "userId") VALUES ('${CB}', '${R}');
++  `);
++
++  // 4) point the app at the restricted role BEFORE importing anything that builds a PrismaClient
++  const u = new URL(adminUrl);
++  u.username = "app_user";
++  u.password = "app_pw";
++  appUrl = u.toString();
++  process.env.DATABASE_URL = appUrl;
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 9).toString("base64");
++
++  ({ getServerSession } = (await import("next-auth/next")) as unknown as { getServerSession: ReturnType<typeof vi.fn> });
++  idRoute = await import("@/app/api/candidates/[id]/route");
++  listRoute = await import("@/app/api/candidates/route");
++  disableRoute = await import("@/app/api/admin/users/[id]/disable/route");
++});
++
++afterAll(async () => {
++  await admin?.end();
++  await container?.stop();
++});
++
++describe("object-level access through the real API handlers", () => {
++  it("A reads A's own record", async () => {
++    login("a@example.com");
++    const res = await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA));
++    expect(res.status).toBe(200);
++    expect(await res.json()).toMatchObject({ id: CA, fullName: "Asha (A)" });
++  });
++
++  it("A cannot read B's record: generic 403, no data", async () => {
++    login("a@example.com");
++    const res = await idRoute.GET(call("GET", `/api/candidates/${CB}`), idCtx(CB));
++    const text = await res.text();
++    expect(res.status).toBe(403);
++    expect(text).not.toContain("Bharat");
++    expect(text).not.toContain("b@example.com");
++  });
++
++  it("A cannot modify or delete B's record, and B's row is untouched", async () => {
++    login("a@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { fullName: "pwned" }), idCtx(CB))).status).toBe(403);
++    expect((await idRoute.DELETE(call("DELETE", `/api/candidates/${CB}`), idCtx(CB))).status).toBe(403);
++    const { rows } = await admin.query(`SELECT "fullName" FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(rows).toEqual([{ fullName: "Bharat (B)" }]);
++  });
++
++  it("list returns only the caller's own records", async () => {
++    login("a@example.com");
++    const body = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(body.items.map((c: { id: string }) => c.id)).toEqual([CA]);
++  });
++
++  it("create stamps ownership from the session even if the body tries to set it", async () => {
++    login("a@example.com");
++    const spoof = await listRoute.POST(call("POST", "/api/candidates", { fullName: "Spoof", ownerId: B }), { params: Promise.resolve({}) });
++    expect(spoof.status).toBe(400); // unknown key rejected
++
++    const ok = await listRoute.POST(call("POST", "/api/candidates", { fullName: "Second profile" }), { params: Promise.resolve({}) });
++    expect(ok.status).toBe(201);
++    const { id } = await ok.json();
++    const { rows } = await admin.query(`SELECT "ownerId" FROM "Candidate" WHERE id = $1`, [id]);
++    expect(rows[0].ownerId).toBe(A);
++    await admin.query(`DELETE FROM "Candidate" WHERE id = $1`, [id]);
++  });
++});
++
++describe("roles: recruiter and admin", () => {
++  it("recruiter lists only assigned candidates and cannot open others", async () => {
++    login("r@example.com");
++    const list = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(list.items.map((c: { id: string }) => c.id)).toEqual([CB]);
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(403);
++  });
++
++  it("recruiter can set status/notes; notes are stored encrypted, visible to recruiters, hidden from the candidate", async () => {
++    login("r@example.com");
++    const patch = await idRoute.PATCH(
++      call("PATCH", `/api/candidates/${CB}`, { status: "SCREENING", recruiterNotes: "very strong profile" }),
++      idCtx(CB)
++    );
++    expect(patch.status).toBe(200);
++    expect(await patch.json()).toMatchObject({ status: "SCREENING", recruiterNotes: "very strong profile" });
++
++    const { rows } = await admin.query(`SELECT "recruiterNotes" FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(rows[0].recruiterNotes.startsWith("v1:")).toBe(true);
++    expect(rows[0].recruiterNotes).not.toContain("strong");
++
++    login("b@example.com"); // the candidate themself
++    const own = await (await idRoute.GET(call("GET", `/api/candidates/${CB}`), idCtx(CB))).json();
++    expect(own.fullName).toBe("Bharat (B)");
++    expect(own).not.toHaveProperty("recruiterNotes");
++  });
++
++  it("a candidate cannot set their own status (property-level), and a recruiter cannot rename the candidate", async () => {
++    login("b@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { status: "OFFER" }), idCtx(CB))).status).toBe(403);
++    login("r@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { fullName: "x" }), idCtx(CB))).status).toBe(403);
++  });
++
++  it("admin sees everything", async () => {
++    login("admin@example.com");
++    const body = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(body.items.map((c: { id: string }) => c.id).sort()).toEqual([CA, CB].sort());
++  });
++
++  it("only admins reach the admin route", async () => {
++    login("a@example.com");
++    expect((await disableRoute.POST(call("POST", `/api/admin/users/${B}/disable`), idCtx(B))).status).toBe(403);
++    const { rows } = await admin.query(`SELECT disabled FROM "User" WHERE id = $1`, [B]);
++    expect(rows[0].disabled).toBe(false);
++  });
++});
++
++describe("Postgres row-level security, independent of application code", () => {
++  it("fails closed: with no actor set, the app role sees zero rows", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    const { rows } = await app.query(`SELECT count(*)::int AS n FROM "Candidate"`);
++    expect(rows[0].n).toBe(0);
++    await app.end();
++  });
++
++  it("raw SQL as user A (bypassing every scope helper) still cannot see or change B's row", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    await app.query("BEGIN");
++    await app.query(`SELECT set_config('app.user_id', $1, true), set_config('app.role', 'USER', true)`, [A]);
++
++    const visible = await app.query(`SELECT id FROM "Candidate"`); // no WHERE at all
++    expect(visible.rows.map((r) => r.id)).toEqual([CA]);
++
++    const update = await app.query(`UPDATE "Candidate" SET "fullName" = 'pwned' WHERE id = $1`, [CB]);
++    expect(update.rowCount).toBe(0);
++    const del = await app.query(`DELETE FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(del.rowCount).toBe(0);
++
++    await expect(
++      app.query(`INSERT INTO "Candidate"(id, "ownerId", "fullName", email, "updatedAt") VALUES (gen_random_uuid(), $1, 'x', 'x@example.com', now())`, [B])
++    ).rejects.toThrow(/row-level security/i);
++    await app.query("ROLLBACK");
++    await app.end();
++  });
++
++  it("the audit trail is append-only for the app role", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    await app.query(`INSERT INTO "AuditLog"(id, event, "requestId") VALUES (gen_random_uuid(), 'test', 'req-1')`);
++    await expect(app.query(`UPDATE "AuditLog" SET event = 'tampered'`)).rejects.toThrow(/permission denied/i);
++    await expect(app.query(`DELETE FROM "AuditLog"`)).rejects.toThrow(/permission denied/i);
++    await app.end();
++  });
++});
++
++describe("denied attempts are audited; disabled accounts are locked out", () => {
++  it("A's earlier cross-user attempts were written to AuditLog", async () => {
++    const { rows } = await admin.query(
++      `SELECT count(*)::int AS n FROM "AuditLog" WHERE event = 'authz_denied' AND "actorId" = $1`,
++      [A]
++    );
++    expect(rows[0].n).toBeGreaterThan(0);
++  });
++
++  it("a disabled user gets 401 on their very next request", async () => {
++    login("a@example.com");
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(200);
++    await admin.query(`UPDATE "User" SET disabled = true WHERE id = $1`, [A]);
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(401);
++  });
++});
+diff --git a/tests/stubs/server-only.ts b/tests/stubs/server-only.ts
+new file mode 100644
+index 0000000..7ec9402
+--- /dev/null
++++ b/tests/stubs/server-only.ts
+@@ -0,0 +1,3 @@
++// Vitest stand-in for the `server-only` package, which throws when imported outside
++// a React Server Components build.
++export {};
+diff --git a/vitest.config.ts b/vitest.config.ts
+new file mode 100644
+index 0000000..d0633e5
+--- /dev/null
++++ b/vitest.config.ts
+@@ -0,0 +1,17 @@
++import { defineConfig } from "vitest/config";
++import path from "node:path";
++
++// Unit tests (fast, no Docker). Integration tests: see vitest.integration.config.ts.
++export default defineConfig({
++  resolve: {
++    alias: {
++      "@": path.resolve(__dirname, "."),
++      "server-only": path.resolve(__dirname, "tests/stubs/server-only.ts"),
++    },
++  },
++  test: {
++    environment: "node",
++    include: ["**/*.test.ts"],
++    exclude: ["node_modules", ".next", "tests/integration/**"],
++  },
++});
+diff --git a/vitest.integration.config.ts b/vitest.integration.config.ts
+new file mode 100644
+index 0000000..000a91a
+--- /dev/null
++++ b/vitest.integration.config.ts
+@@ -0,0 +1,19 @@
++import { defineConfig } from "vitest/config";
++import path from "node:path";
++
++// Integration tests: real Postgres via Testcontainers (needs Docker).
++export default defineConfig({
++  resolve: {
++    alias: {
++      "@": path.resolve(__dirname, "."),
++      "server-only": path.resolve(__dirname, "tests/stubs/server-only.ts"),
++    },
++  },
++  test: {
++    environment: "node",
++    include: ["tests/integration/**/*.int.test.ts"],
++    testTimeout: 180_000,
++    hookTimeout: 180_000,
++    fileParallelism: false,
++  },
++});
+-- 
+2.43.0
+

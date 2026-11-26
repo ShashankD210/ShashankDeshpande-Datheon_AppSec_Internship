@@ -1,0 +1,25 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+
+# env files (never commit real secrets)
+.env
+.env.*
+!.env.example
+
+# logs and OS junk
+*.log
+npm-debug.log*
+.DS_Store
+
+# tooling
+coverage/
+*.tsbuildinfo
+.vercel/
+
+# tsc incremental cache
+*.tsbuildinfo

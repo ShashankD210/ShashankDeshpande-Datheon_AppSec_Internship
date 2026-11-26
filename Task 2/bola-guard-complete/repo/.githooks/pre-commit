@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# Enabled automatically by `npm install` (the "prepare" script sets core.hooksPath).
+set -e
+
+echo "pre-commit: authorization lint"
+npm run --silent lint:authz
+
+if command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks secret scan (staged changes)"
+  gitleaks protect --staged --redact
+else
+  echo "pre-commit: gitleaks not installed, skipping secret scan (https://github.com/gitleaks/gitleaks)"
+fi

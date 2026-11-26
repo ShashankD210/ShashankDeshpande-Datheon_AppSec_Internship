@@ -1,0 +1,13 @@
+CREATE TYPE "Role" AS ENUM ('USER','RECRUITER','ADMIN');
+CREATE TYPE "CandidateStatus" AS ENUM ('NEW','SCREENING','INTERVIEW','OFFER','REJECTED');
+CREATE TABLE "User" (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, role "Role" NOT NULL DEFAULT 'USER',
+  disabled BOOLEAN NOT NULL DEFAULT false, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE "Candidate" (id TEXT PRIMARY KEY, "ownerId" TEXT NOT NULL REFERENCES "User"(id) ON DELETE CASCADE,
+  "fullName" TEXT NOT NULL, email TEXT NOT NULL, phone TEXT, "resumeKey" TEXT, "recruiterNotes" TEXT,
+  status "CandidateStatus" NOT NULL DEFAULT 'NEW', "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL);
+CREATE INDEX ON "Candidate"("ownerId"); CREATE INDEX ON "Candidate"("ownerId", status);
+CREATE TABLE "CandidateRecruiter" ("candidateId" TEXT NOT NULL REFERENCES "Candidate"(id) ON DELETE CASCADE,
+  "userId" TEXT NOT NULL REFERENCES "User"(id) ON DELETE CASCADE, PRIMARY KEY ("candidateId","userId"));
+CREATE TABLE "AuditLog" (id TEXT PRIMARY KEY, at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, event TEXT NOT NULL,
+  "requestId" TEXT NOT NULL, "actorId" TEXT, resource TEXT, "resourceId" TEXT, action TEXT, meta JSONB);

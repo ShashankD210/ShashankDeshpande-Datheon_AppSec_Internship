@@ -12,8 +12,9 @@ task is a self-contained, runnable project with tests, CI, and documentation.
 Datheon/
 ├── Task 1/                 # IDOR recon & responsible disclosure demo
 │   └── files/idor-recon-demo/
-├── Task 2/                 # BOLA/IDOR remediation package (Next.js + Prisma)
-│   └── bola-guard-complete.zip
+├── Task 2/                 # BOLA/IDOR remediation (Next.js + Prisma)
+│   ├── bola-guard-complete.zip
+│   └── bola-guard-complete/   # extracted, browsable tree (repo/, pr/, harness)
 ├── Task 3/                 # Cryptographic session security (HttpOnly cookies)
 │   └── secure-session/
 ├── Task 4/                 # Secure public lookup API (Next.js 16)
@@ -62,7 +63,7 @@ npm start                      # http://localhost:3001
 ```
 
 ### Task 2 — BOLA/IDOR Remediation (Next.js + Prisma)
-`Task 2/bola-guard-complete.zip`
+`Task 2/bola-guard-complete/` (also shipped as `bola-guard-complete.zip`)
 
 Complete package: `repo/` (branch `main` = vulnerable baseline, `fix/bola-idor-candidates` =
 the fix), `pr/` (description + diff + patches), and a `verification-harness/`. Adds a guarded
@@ -70,7 +71,7 @@ data-access layer, session-scoped queries, field-level policy, uniform 401/403 r
 Postgres Row-Level Security.
 
 ```bash
-unzip bola-guard-complete.zip && cd bola-guard-complete/repo
+cd "Task 2/bola-guard-complete/repo"   # or: unzip bola-guard-complete.zip first
 npm install && npx prisma generate
 npm run lint:authz && npm run typecheck && npm test   # 77 tests
 npm run build                                         # next build
@@ -120,7 +121,7 @@ All four tasks were installed, built, and verified in the environment above:
 ## Notes
 
 - `node_modules/`, `.next/`, logs, `.env` secrets, and generated artifacts are git-ignored.
-- Task 2's nested project history is preserved inside the zip; the zip is committed as the deliverable.
+- Task 2 is committed both as the browsable `bola-guard-complete/` tree and as `bola-guard-complete.zip`.
 - Dependency audit: Tasks 3 & 4 report 0 vulnerabilities; Task 2 reports transitive dev/build
   advisories only (no `audit fix --force` applied, to avoid breaking changes).
 

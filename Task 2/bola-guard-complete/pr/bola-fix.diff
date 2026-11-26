@@ -1,0 +1,3617 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..921a405
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,34 @@
++# Copy to .env and fill in. Never commit .env.
++
++# Postgres. The app should connect as a NON-superuser role without BYPASSRLS
++# if you enable the row-level security policies in prisma/rls.sql.
++DATABASE_URL="postgresql://app_user:change-me@localhost:5432/bola_guard?schema=public"
++
++# NextAuth (generate with: openssl rand -base64 32)
++NEXTAUTH_URL="http://localhost:3000"
++NEXTAUTH_SECRET="replace-with-a-long-random-string"
++
++# Example OAuth provider (swap for your own)
++GITHUB_ID=""
++GITHUB_SECRET=""
++
++# Private bucket for resumes (served only through short-lived signed URLs)
++S3_REGION="ap-south-1"
++S3_BUCKET="your-private-resume-bucket"
++
++# Field encryption for recruiterNotes: 32 random bytes, base64 (openssl rand -base64 32)
++FIELD_ENCRYPTION_KEY=""
++
++# Optional: shared denial throttle across instances (Upstash Redis REST). Leave empty for in-memory.
++UPSTASH_REDIS_REST_URL=""
++UPSTASH_REDIS_REST_TOKEN=""
++# Denied lookups per actor per minute before 429 (default 20)
++DENIAL_LIMIT="20"
++
++# Optional: Slack-compatible webhook for security alerts (enumeration suspected)
++ALERT_WEBHOOK_URL=""
++
++# Retention job (scripts/purge-stale-candidates.mjs). Use a dedicated maintenance role,
++# NOT the web app's role, because RLS hides rows from app_user.
++RETENTION_DAYS="365"
++MAINTENANCE_DATABASE_URL=""
+diff --git a/.githooks/pre-commit b/.githooks/pre-commit
+new file mode 100755
+index 0000000..e680319
+--- /dev/null
++++ b/.githooks/pre-commit
+@@ -0,0 +1,13 @@
++#!/usr/bin/env sh
++# Enabled automatically by `npm install` (the "prepare" script sets core.hooksPath).
++set -e
++
++echo "pre-commit: authorization lint"
++npm run --silent lint:authz
++
++if command -v gitleaks >/dev/null 2>&1; then
++  echo "pre-commit: gitleaks secret scan (staged changes)"
++  gitleaks protect --staged --redact
++else
++  echo "pre-commit: gitleaks not installed, skipping secret scan (https://github.com/gitleaks/gitleaks)"
++fi
+diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS
+new file mode 100644
+index 0000000..b42b784
+--- /dev/null
++++ b/.github/CODEOWNERS
+@@ -0,0 +1,14 @@
++# Security-sensitive paths require review from the owner below.
++# Replace @your-username with your GitHub user or team (for example @your-org/security),
++# and enable "Require review from Code Owners" in branch protection (see docs/REPO-SETTINGS.md).
++
++/lib/authz.ts            @your-username
++/lib/scope.ts            @your-username
++/lib/policy.ts           @your-username
++/lib/dal/                @your-username
++/lib/db-actor.ts         @your-username
++/lib/crypto.ts           @your-username
++/middleware.ts           @your-username
++/prisma/                 @your-username
++/.github/                @your-username
++/scripts/                @your-username
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..29be80d
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,17 @@
++version: 2
++updates:
++  - package-ecosystem: npm
++    directory: /
++    schedule:
++      interval: weekly
++    open-pull-requests-limit: 10
++    groups:
++      prisma:
++        patterns: ["prisma", "@prisma/*"]
++      testing:
++        patterns: ["vitest", "@testcontainers/*", "pg", "@types/pg"]
++
++  - package-ecosystem: github-actions
++    directory: /
++    schedule:
++      interval: weekly
+diff --git a/.github/pull_request_template.md b/.github/pull_request_template.md
+new file mode 100644
+index 0000000..002d338
+--- /dev/null
++++ b/.github/pull_request_template.md
+@@ -0,0 +1,15 @@
++## What changed
++
++<!-- One or two sentences. -->
++
++## Authorization checklist (required for any route, DAL or schema change)
++
++- [ ] Identity comes from the session only; nothing identity-related is read from the request
++- [ ] Data access goes through `lib/dal/*` (no `@/lib/prisma` import in `app/`)
++- [ ] Every query on an owned model uses a `scope<Model>()` helper; writes use `updateMany` / `deleteMany`
++- [ ] Not-found and not-yours return the same response
++- [ ] Responses use an explicit `select` / DTO; no internal fields, keys or ciphertext
++- [ ] Input schemas are `.strict()`; field-level permissions are updated in `lib/policy.ts`
++- [ ] New or changed route has a sibling `route.test.ts` (401 / other user's id -> 403 / bad id -> 400)
++- [ ] New owned model: added to `OWNED_MODELS`, has an RLS policy in `prisma/rls.sql`, and a case in the integration test
++- [ ] No secrets, tokens or personal data in code, fixtures or logs
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..e90b260
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,90 @@
++name: CI
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    env:
++      DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      # Commit package-lock.json after your first `npm install`, then switch this to `npm ci`.
++      - run: npm install --no-audit --no-fund
++
++      - run: npx prisma generate
++
++      # Fails the build on unscoped queries to owned models, direct prisma imports in app/,
++      # and API routes without a sibling route.test.ts.
++      - name: Authorization lint
++        run: npm run lint:authz
++
++      - name: Typecheck
++        run: npm run typecheck
++
++      - name: Unit tests
++        run: npm test
++
++  integration:
++    runs-on: ubuntu-latest # Docker is available on GitHub-hosted Ubuntu runners
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      - run: npm install --no-audit --no-fund
++
++      - run: npx prisma generate
++        env:
++          DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
++
++      - name: Integration tests (real Postgres, RLS, two-user access)
++        run: npm run test:integration
++
++  rls:
++    runs-on: ubuntu-latest
++    services:
++      postgres:
++        image: postgres:16-alpine
++        env:
++          POSTGRES_PASSWORD: postgres
++        ports: ["5432:5432"]
++        options: >-
++          --health-cmd "pg_isready -U postgres"
++          --health-interval 5s
++          --health-timeout 5s
++          --health-retries 10
++    env:
++      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      - run: npm install --no-audit --no-fund
++
++      - name: Create schema from prisma/schema.prisma
++        run: npx prisma db push --skip-generate
++
++      # Applies prisma/app-role.sql + prisma/rls.sql and checks, as the restricted role, that
++      # user A cannot read/modify/delete user B's rows even with raw SQL. Needs only psql.
++      - name: Verify row-level security against real Postgres
++        run: bash scripts/verify-rls.sh
+diff --git a/.github/workflows/codeql.yml b/.github/workflows/codeql.yml
+new file mode 100644
+index 0000000..cd23363
+--- /dev/null
++++ b/.github/workflows/codeql.yml
+@@ -0,0 +1,23 @@
++name: CodeQL
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++  schedule:
++    - cron: "0 3 * * 1" # weekly
++
++permissions:
++  contents: read
++  security-events: write
++
++jobs:
++  analyze:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: github/codeql-action/init@v3
++        with:
++          languages: javascript-typescript
++          queries: security-extended
++      - uses: github/codeql-action/analyze@v3
+diff --git a/.github/workflows/gitleaks.yml b/.github/workflows/gitleaks.yml
+new file mode 100644
+index 0000000..505172f
+--- /dev/null
++++ b/.github/workflows/gitleaks.yml
+@@ -0,0 +1,22 @@
++name: Secret scan
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  gitleaks:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0 # scan full history, not just the tip
++      - uses: gitleaks/gitleaks-action@v2
++        env:
++          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          # Organization-owned repos need a free license key: GITLEAKS_LICENSE secret.
++          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+diff --git a/.gitignore b/.gitignore
+index fc4f868..a781b0e 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,6 +1,25 @@
++# dependencies
+ node_modules/
++
++# next.js
+ .next/
++out/
++next-env.d.ts
++
++# env files (never commit real secrets)
+ .env
+ .env.*
+ !.env.example
++
++# logs and OS junk
++*.log
++npm-debug.log*
++.DS_Store
++
++# tooling
++coverage/
++*.tsbuildinfo
++.vercel/
++
++# tsc incremental cache
+ *.tsbuildinfo
+diff --git a/README.md b/README.md
+index 1a1d800..c3e26d0 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,129 @@
+ # bola-guard-nextjs
+ 
+-Candidate API (Next.js App Router + Prisma). **This baseline is intentionally vulnerable to BOLA/IDOR.**
+-See the `fix/bola-idor-candidates` branch / pull request for the remediation.
++A reference implementation for fixing **Broken Object Level Authorization (BOLA / IDOR)** in a
++Next.js (App Router) + Node.js API backed by Prisma and Postgres.
++
++The vulnerable pattern it replaces:
++
++```ts
++// Any caller, any id, full row, raw errors
++const candidate = await prisma.candidate.findUnique({ where: { id: params.id } });
++return Response.json(candidate);
++```
++
++See it fail and see the fix side by side: `examples/vulnerable/exploit.test.ts`.
++
++## How a request is protected (five layers)
++
++| Layer | Question it answers | Where |
++|---|---|---|
++| **Session** | Who is calling? Identity comes only from the verified session; disabled users are locked out next request | `lib/authz.ts` (`withAuth`, `resolveActor`) |
++| **Function level** | May this role perform this action at all? | `lib/policy.ts` (`can`), `withAuth(handler, { roles })` |
++| **Object level** | May this actor touch *this record*? Ownership is part of the query | `lib/scope.ts`, `lib/dal/*` |
++| **Property level** | Which fields may this role read or write? Strict schemas, per-role selects, encrypted notes | `lib/policy.ts`, `lib/dal/candidates.ts`, `lib/crypto.ts` |
++| **Database** | Would Postgres allow it even if the app were wrong? Row-level security, least-privilege role | `prisma/rls.sql`, `prisma/app-role.sql`, `lib/db-actor.ts` |
++
++Responses never reveal whether a record exists: not-found and not-yours are the same generic `403`;
++unauthenticated callers get `401`; repeated denials get `429`. Error bodies are fixed strings plus a
++request id. Details go to redacted server logs and an append-only `AuditLog` table.
++
++Extra hardening: same-origin check for writes (`lib/csrf.ts`), CSP/HSTS headers (`middleware.ts`),
++PII-redacting logs (`lib/log.ts`), optional Slack alerts (`lib/alert.ts`), and a denial throttle that can
++use Upstash Redis for multi-instance deployments (`lib/denial-rate-limit.ts`).
++
++## Layout
++
++```
++app/api/candidates/route.ts                  list (scoped, paginated) + create (owner from session)
++app/api/candidates/[id]/route.ts             GET / PATCH / DELETE through the DAL
++app/api/candidates/[id]/resume/route.ts      nested resource: authorize parent, 60s signed URL
++app/api/admin/users/[id]/disable/route.ts    function-level example (ADMIN only)
++app/api/**/route.test.ts                     per-route tests (every protected route needs one)
++lib/authz.ts       withAuth, resolveActor, deny, parseId
++lib/policy.ts      roles, actions, field-level write rules, patch schema
++lib/scope.ts       scopeCandidates(): the object-level WHERE
++lib/dal/           the only code allowed to touch Prisma for owned data (server-only)
++lib/db-actor.ts    transaction wrapper that sets app.user_id / app.role for RLS
++lib/csrf.ts  lib/crypto.ts  lib/log.ts  lib/audit.ts  lib/alert.ts  lib/denial-rate-limit.ts
++middleware.ts                                edge 401 gate + security headers (defense in depth only)
++prisma/schema.prisma  rls.sql  app-role.sql  models, RLS policies, least-privilege role
++tests/integration/                           real Postgres via Testcontainers (needs Docker)
++examples/vulnerable/                         intentionally vulnerable handler + exploit-vs-fix test
++scripts/check-unscoped-queries.mjs           CI lint: unscoped owned-model queries, prisma in app/
++scripts/check-route-tests.mjs                CI lint: every route has a test file
++scripts/verify-rls.sh                        psql-only proof that Postgres itself blocks cross-user access
++scripts/purge-stale-candidates.mjs           retention job
++docs/                                        checklist, repo settings, data protection
++.github/                                     CI, CodeQL, gitleaks, Dependabot, CODEOWNERS, PR template
++```
++
++> **Status:** see [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for exactly what has been verified (77 unit tests, 21 real-Postgres RLS checks, mutation-tested) and what you still need to run yourself.
++
++## Quick start
++
++```bash
++cp .env.example .env            # fill in values (generate secrets with: openssl rand -base64 32)
++npm install
++npx prisma migrate dev --name init
++psql "$ADMIN_DATABASE_URL" -f prisma/app-role.sql -f prisma/rls.sql   # as the DB owner
++# then point DATABASE_URL at app_user (change its password first)
++npm run dev
++```
++
++Checks:
++
++```bash
++npm test                  # unit tests: routes, DAL scoping, CSRF, crypto, throttle, exploit demo
++npm run test:integration  # real Postgres + RLS + two-user access (Docker required)
++npm run verify:rls        # RLS policies against any scratch Postgres, psql only (no Docker, no Node test runner)
++npm run typecheck
++npm run lint:authz        # unscoped queries, prisma imports in app/, routes without tests
++```
++
++## Adding a new protected resource
++
++1. Add the model with an `ownerId` (indexed) and an RLS policy in `prisma/rls.sql`.
++2. Add `scope<Model>()` to `lib/scope.ts` and list the model in `OWNED_MODELS` (`scripts/check-unscoped-queries.mjs`).
++3. Add a DAL module in `lib/dal/` with role checks, scoped queries and an explicit `select`.
++4. Add actions/fields to `lib/policy.ts`.
++5. Build routes with `withAuth`, `parseId`, strict zod schemas and `deny(requestId, { actor, ... })`.
++6. Copy a `route.test.ts`, add a case to `tests/integration/bola.int.test.ts`. CI fails without them.
++
++## Production notes
++
++- Connect the app as `app_user` (no superuser, no `BYPASSRLS`), never as the owner. Run migrations with the owner role.
++- Set `FIELD_ENCRYPTION_KEY`, keep keys in a secrets manager, and read `docs/DATA-PROTECTION.md`.
++- Set `UPSTASH_REDIS_REST_*` if you run more than one instance; the in-memory throttle is per process.
++- Keep Next.js patched (CVE-2025-29927). Middleware here is only a first gate.
++- Replace `@your-username` in `.github/CODEOWNERS`, then follow `docs/REPO-SETTINGS.md`.
++
++## Known limitations
++
++- Example code: adapt roles, scopes and the auth provider to your data model, and review before production use.
++- The denial limiter fails open if its shared store is down (denials are still enforced and audited).
++- RLS lets an assigned recruiter UPDATE a candidate row; the application limits *which columns* (`lib/policy.ts`).
++  Add column-level privileges or a trigger if you need the database to enforce that too.
++- Resume files are not deleted by the retention job; use a bucket lifecycle rule.
++
++## Publish to GitHub
++
++```bash
++cd bola-guard-nextjs
++git init -b main
++git add .
++git commit -m "Add BOLA/IDOR remediation reference implementation"
++
++# with the GitHub CLI
++gh repo create bola-guard-nextjs --public --source=. --remote=origin --push
++
++# or create an empty repo on github.com first, then:
++git remote add origin https://github.com/<your-username>/bola-guard-nextjs.git
++git push -u origin main
++```
++
++Update the copyright holder in `LICENSE` before publishing. After your first `npm install`, commit
++`package-lock.json` and switch the CI steps to `npm ci`.
++
++## License
++
++MIT
+diff --git a/SECURITY.md b/SECURITY.md
+new file mode 100644
+index 0000000..22b60cd
+--- /dev/null
++++ b/SECURITY.md
+@@ -0,0 +1,34 @@
++# Security Policy
++
++## Reporting a vulnerability
++
++Please do not open a public issue for security problems. Use GitHub's
++**Security -> Report a vulnerability** (private advisory) on this repository, or
++email the maintainer listed in the repository profile. Include reproduction
++steps and the affected route. You can expect an acknowledgement within a few
++business days.
++
++## Scope and intent
++
++This repository is a defensive reference implementation for fixing Broken
++Object Level Authorization (BOLA/IDOR). It is example code: review it against
++your own threat model, data model and compliance requirements before using it
++in production.
++
++## Known limitations
++
++- `middleware.ts` is a defense-in-depth gate only. It cannot check object
++  ownership; authorization is enforced per route by `withAuth`, the data-access
++  layer (`lib/dal`) and, underneath, Postgres row-level security.
++- Row-level security only protects you if the app connects as a role that is
++  subject to it (`app_user` in `prisma/app-role.sql`: not a superuser, no
++  `BYPASSRLS`). Migrations and the retention job use a separate privileged role.
++- RLS lets an assigned recruiter UPDATE a candidate row; which *columns* they may
++  change is enforced in the application (`lib/policy.ts`), not by the database.
++- The denial throttle is in-memory unless Upstash Redis is configured, and it fails
++  open if its store is unreachable (denials are still enforced and audited).
++- Resume files live in object storage; deleting a candidate row does not delete
++  the file. Use a bucket lifecycle rule.
++- The test suites were developed without access to the npm registry; run
++  `npm test`, `npm run typecheck` and `npm run test:integration` in your own
++  environment before relying on them.
+diff --git a/app/api/admin/users/[id]/disable/route.test.ts b/app/api/admin/users/[id]/disable/route.test.ts
+new file mode 100644
+index 0000000..be82a01
+--- /dev/null
++++ b/app/api/admin/users/[id]/disable/route.test.ts
+@@ -0,0 +1,53 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/users", () => ({ disableUser: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { disableUser } from "@/lib/dal/users";
++import { POST } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++const call = (id: string) => POST(req("POST", `/api/admin/users/${id}/disable`), ctx({ id }));
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("POST /api/admin/users/[id]/disable (function-level authorization)", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    expect((await call(OTHER_ID)).status).toBe(401);
++  });
++
++  it.each(["USER", "RECRUITER"] as const)("403 for role %s, and the DAL is never called", async (role: "USER" | "RECRUITER") => {
++    loginAs("x@example.com", role);
++    expect((await call(OTHER_ID)).status).toBe(403);
++    expect(disableUser).not.toHaveBeenCalled();
++  });
++
++  it("admins can disable another user", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("ok");
++    expect((await call(OTHER_ID)).status).toBe(204);
++    expect(disableUser).toHaveBeenCalledWith(expect.objectContaining({ role: "ADMIN" }), OTHER_ID);
++  });
++
++  it("admins cannot disable themselves", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("self");
++    expect((await call(USER_ID)).status).toBe(400);
++  });
++
++  it("404 for an unknown target (admins are allowed to learn this)", async () => {
++    loginAs("admin@example.com", "ADMIN");
++    mocked(disableUser).mockResolvedValue("not_found");
++    expect((await call(OTHER_ID)).status).toBe(404);
++  });
++});
+diff --git a/app/api/admin/users/[id]/disable/route.ts b/app/api/admin/users/[id]/disable/route.ts
+new file mode 100644
+index 0000000..232dae9
+--- /dev/null
++++ b/app/api/admin/users/[id]/disable/route.ts
+@@ -0,0 +1,24 @@
++// app/api/admin/users/[id]/disable/route.ts
++//
++// Function-level authorization (BFLA) example: only ADMIN may call this. The role gate sits in
++// withAuth (so non-admins never reach the handler) and again in the DAL (so a Server Action or
++// script calling disableUser() directly is also checked).
++
++import { NextResponse } from "next/server";
++import { withAuth, parseId, badRequest, notFound } from "@/lib/authz";
++import { disableUser } from "@/lib/dal/users";
++
++export const POST = withAuth(
++  async (_req, { actor, params, requestId }) => {
++    const id = parseId(params.id);
++    if (!id) return badRequest(requestId);
++
++    const result = await disableUser(actor, id);
++    if (result === "self") return badRequest(requestId);
++    if (result === "not_found") return notFound(requestId);
++    if (result === "forbidden") return notFound(requestId); // unreachable behind the role gate
++
++    return new NextResponse(null, { status: 204 });
++  },
++  { roles: ["ADMIN"] }
++);
+diff --git a/app/api/candidates/[id]/resume/route.test.ts b/app/api/candidates/[id]/resume/route.test.ts
+new file mode 100644
+index 0000000..6c16605
+--- /dev/null
++++ b/app/api/candidates/[id]/resume/route.test.ts
+@@ -0,0 +1,51 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({ getResumeKey: vi.fn() }));
++vi.mock("@/lib/storage", () => ({ getSignedDownloadUrl: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { getResumeKey } from "@/lib/dal/candidates";
++import { getSignedDownloadUrl } from "@/lib/storage";
++import { GET } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates/[id]/resume", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}/resume`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(401);
++    expect(getSignedDownloadUrl).not.toHaveBeenCalled();
++  });
++
++  it("403 for someone else's resume, and no URL is ever signed", async () => {
++    loginAs("a@example.com");
++    mocked(getResumeKey).mockResolvedValue(null); // parent not in scope, or no resume
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}/resume`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++    expect(getSignedDownloadUrl).not.toHaveBeenCalled();
++  });
++
++  it("returns only a short-lived signed URL; the storage key never leaves the server", async () => {
++    loginAs("a@example.com");
++    mocked(getResumeKey).mockResolvedValue("resumes/secret-internal-key.pdf");
++    mocked(getSignedDownloadUrl).mockResolvedValue("https://bucket.example/signed?sig=abc");
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}/resume`), ctx({ id: USER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(200);
++    expect(getSignedDownloadUrl).toHaveBeenCalledWith("resumes/secret-internal-key.pdf", { expiresInSeconds: 60 });
++    expect(text).toContain("signed?sig=abc");
++    expect(text).not.toContain("secret-internal-key");
++  });
++});
+diff --git a/app/api/candidates/[id]/resume/route.ts b/app/api/candidates/[id]/resume/route.ts
+index 9b32859..aaea13c 100644
+--- a/app/api/candidates/[id]/resume/route.ts
++++ b/app/api/candidates/[id]/resume/route.ts
+@@ -1,11 +1,24 @@
+-import { prisma } from "@/lib/prisma";
++// app/api/candidates/[id]/resume/route.ts  (nested resource / file access)
++//
++// Child resources are a frequent IDOR gap: devs guard /candidates/:id but forget
++// /candidates/:id/resume, /documents/:docId, /notes/:noteId, or direct storage URLs.
++// Rule: authorize the PARENT with the scoped query, then derive the child from it.
++
++import { NextResponse } from "next/server";
++import { withAuth, parseId, deny, badRequest } from "@/lib/authz";
++import { getResumeKey } from "@/lib/dal/candidates";
+ import { getSignedDownloadUrl } from "@/lib/storage";
+ 
+-// VULNERABLE: anyone with a candidate id gets a signed URL for that candidate's resume,
+-// and the internal storage key is returned too.
++export const GET = withAuth(async (_req, { actor, params, requestId }) => {
++  const id = parseId(params.id);
++  if (!id) return badRequest(requestId);
++
++  const resumeKey = await getResumeKey(actor, id);
++  if (!resumeKey) {
++    return deny(requestId, { actor, resource: "candidate.resume", resourceId: id, action: "read" });
++  }
+ 
+-export async function GET(_req: Request, { params }: { params: { id: string } }) {
+-  const c = await prisma.candidate.findUnique({ where: { id: params.id } });
+-  if (!c?.resumeKey) return new Response("not found", { status: 404 });
+-  return Response.json({ key: c.resumeKey, url: await getSignedDownloadUrl(c.resumeKey) });
+-}
++  // Short-lived, single-object signed URL (60s). Bucket stays private; no public object URLs.
++  const url = await getSignedDownloadUrl(resumeKey, { expiresInSeconds: 60 });
++  return NextResponse.json({ url }, { headers: { "Cache-Control": "private, no-store" } });
++});
+diff --git a/app/api/candidates/[id]/route.test.ts b/app/api/candidates/[id]/route.test.ts
+new file mode 100644
+index 0000000..09f67b4
+--- /dev/null
++++ b/app/api/candidates/[id]/route.test.ts
+@@ -0,0 +1,181 @@
++// Route-level behavior: authentication, id validation, 401/403/429 mapping, field-level rules,
++// CSRF, and that failures leak nothing. The DAL is mocked here; its scoping is covered in
++// lib/dal/candidates.test.ts and against a real database in tests/integration.
++
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({
++  getCandidate: vi.fn(),
++  updateCandidate: vi.fn(),
++  deleteCandidate: vi.fn(),
++}));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { getCandidate, updateCandidate, deleteCandidate } from "@/lib/dal/candidates";
++import { GET, PATCH, DELETE } from "./route";
++import { loginAs, req, ctx, USER_ID, OTHER_ID, MISSING_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates/[id]", () => {
++  it("401 when unauthenticated, and never reaches the DAL", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("401 for a disabled account, even though its session is still valid", async () => {
++    loginAs("a@example.com", "USER", USER_ID, { disabled: true });
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("401 when the session email has no matching user row", async () => {
++    loginAs("ghost@example.com", "USER", USER_ID, { unknownUser: true });
++    const res = await GET(req("GET", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(401);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("passes the SESSION identity to the DAL, not anything from the request", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    await GET(
++      req("GET", `/api/candidates/${OTHER_ID}?userId=${OTHER_ID}&email=b@example.com`, {
++        headers: { "x-user-id": OTHER_ID },
++      }),
++      ctx({ id: OTHER_ID })
++    );
++    expect(getCandidate).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID, email: "a@example.com" }), OTHER_ID);
++  });
++
++  it("403 with a generic body when A requests B's record", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(403);
++    expect(text).not.toMatch(/prisma|candidate|select|where|stack|at \w+/i);
++  });
++
++  it("returns the same 403 for a nonexistent id (no enumeration oracle)", async () => {
++    loginAs("a@example.com");
++    mocked(getCandidate).mockResolvedValue(null);
++    const res = await GET(req("GET", `/api/candidates/${MISSING_ID}`), ctx({ id: MISSING_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("400 on malformed ids before any DB call", async () => {
++    loginAs("a@example.com");
++    const res = await GET(req("GET", "/api/candidates/1%20OR%201=1"), ctx({ id: "1 OR 1=1" }));
++    expect(res.status).toBe(400);
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("429 once the actor has been throttled for enumeration", async () => {
++    loginAs("a@example.com");
++    mocked(isBlocked).mockResolvedValue(true);
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(429);
++    expect(res.headers.get("Retry-After")).toBe("60");
++    expect(getCandidate).not.toHaveBeenCalled();
++  });
++
++  it("500 hides internals when the DAL throws", async () => {
++    loginAs("a@example.com");
++    vi.spyOn(console, "error").mockImplementation(() => {});
++    mocked(getCandidate).mockRejectedValue(
++      new Error('Invalid `prisma.candidate.findFirst()` invocation: column "ssn" does not exist')
++    );
++    const res = await GET(req("GET", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    const text = await res.text();
++    expect(res.status).toBe(500);
++    expect(text).not.toMatch(/ssn|prisma|column/i);
++  });
++});
++
++describe("PATCH /api/candidates/[id]", () => {
++  it("403 when the scoped update matches nothing (someone else's record)", async () => {
++    loginAs("a@example.com");
++    mocked(updateCandidate).mockResolvedValue(null);
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { fullName: "x" } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("400 on mass-assignment of unknown keys like ownerId", async () => {
++    loginAs("a@example.com");
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { ownerId: USER_ID } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(400);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when a candidate tries to set a recruiter-only field (status)", async () => {
++    loginAs("a@example.com", "USER");
++    const res = await PATCH(req("PATCH", `/api/candidates/${USER_ID}`, { body: { status: "OFFER" } }), ctx({ id: USER_ID }));
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when a recruiter tries to edit candidate-owned fields", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    const res = await PATCH(req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { fullName: "x" } }), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++
++  it("recruiters may set status and notes", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    mocked(updateCandidate).mockResolvedValue({ id: OTHER_ID, status: "SCREENING" });
++    const res = await PATCH(
++      req("PATCH", `/api/candidates/${OTHER_ID}`, { body: { status: "SCREENING", recruiterNotes: "strong" } }),
++      ctx({ id: OTHER_ID })
++    );
++    expect(res.status).toBe(200);
++    expect(updateCandidate).toHaveBeenCalledWith(
++      expect.objectContaining({ role: "RECRUITER" }),
++      OTHER_ID,
++      { status: "SCREENING", recruiterNotes: "strong" }
++    );
++  });
++
++  it("403 for a cross-site write (CSRF) before authentication or any DB work", async () => {
++    loginAs("a@example.com");
++    const res = await PATCH(
++      req("PATCH", `/api/candidates/${USER_ID}`, {
++        body: { fullName: "x" },
++        headers: { origin: "https://evil.example" },
++      }),
++      ctx({ id: USER_ID })
++    );
++    expect(res.status).toBe(403);
++    expect(updateCandidate).not.toHaveBeenCalled();
++  });
++});
++
++describe("DELETE /api/candidates/[id]", () => {
++  it("403 when nothing was deleted (someone else's record)", async () => {
++    loginAs("a@example.com");
++    mocked(deleteCandidate).mockResolvedValue(false);
++    const res = await DELETE(req("DELETE", `/api/candidates/${OTHER_ID}`), ctx({ id: OTHER_ID }));
++    expect(res.status).toBe(403);
++  });
++
++  it("204 when the actor owns the record", async () => {
++    loginAs("a@example.com");
++    mocked(deleteCandidate).mockResolvedValue(true);
++    const res = await DELETE(req("DELETE", `/api/candidates/${USER_ID}`), ctx({ id: USER_ID }));
++    expect(res.status).toBe(204);
++  });
++});
+diff --git a/app/api/candidates/[id]/route.ts b/app/api/candidates/[id]/route.ts
+index 63e7238..e14a67c 100644
+--- a/app/api/candidates/[id]/route.ts
++++ b/app/api/candidates/[id]/route.ts
+@@ -1,20 +1,68 @@
+-import { prisma } from "@/lib/prisma";
+-
+-// VULNERABLE: blind single-parameter lookups (BOLA / IDOR).
+-// No authentication, no ownership check, whole row returned, raw errors bubble up.
+-
+-export async function GET(_req: Request, { params }: { params: { id: string } }) {
+-  const candidate = await prisma.candidate.findUnique({ where: { id: params.id } });
+-  return Response.json(candidate);
+-}
+-
+-export async function PATCH(req: Request, { params }: { params: { id: string } }) {
+-  const data = await req.json(); // mass assignment: client controls ownerId, status, ...
+-  const updated = await prisma.candidate.update({ where: { id: params.id }, data });
+-  return Response.json(updated);
+-}
+-
+-export async function DELETE(_req: Request, { params }: { params: { id: string } }) {
+-  await prisma.candidate.delete({ where: { id: params.id } });
+-  return new Response(null, { status: 204 });
+-}
++// app/api/candidates/[id]/route.ts
++//
++// ---------------------------------------------------------------
++// BEFORE (vulnerable: classic BOLA/IDOR)
++// ---------------------------------------------------------------
++// export async function GET(req, { params }) {
++//   const candidate = await prisma.candidate.findUnique({ where: { id: params.id } });
++//   return Response.json(candidate);          // any ID, any caller, full row
++// }
++//
++// Problems: no authentication, no ownership check, returns the full row
++// (internal fields), and Prisma errors bubble up with schema details.
++// ---------------------------------------------------------------
++
++import { NextResponse } from "next/server";
++import { withAuth, parseId, deny, badRequest } from "@/lib/authz";
++import { getCandidate, updateCandidate, deleteCandidate } from "@/lib/dal/candidates";
++import { candidatePatchSchema, forbiddenCandidateFields } from "@/lib/policy";
++
++export const GET = withAuth(async (_req, { actor, params, requestId }) => {
++  const id = parseId(params.id);
++  if (!id) return badRequest(requestId);
++
++  const candidate = await getCandidate(actor, id);
++
++  // Not found and not-yours are indistinguishable to the caller, so IDs can't be enumerated.
++  if (!candidate) {
++    return deny(requestId, { actor, resource: "candidate", resourceId: id, action: "read" });
++  }
++  return NextResponse.json(candidate, { headers: { "Cache-Control": "private, no-store" } });
++});
++
++export const PATCH = withAuth(async (req, { actor, params, requestId }) => {
++  const id = parseId(params.id);
++  if (!id) return badRequest(requestId);
++
++  // Unknown keys (ownerId, role, id, ...) fail here: 400. This blocks mass-assignment.
++  const body = candidatePatchSchema.safeParse(await req.json().catch(() => null));
++  if (!body.success) return badRequest(requestId);
++
++  // Known fields this role may not write (e.g. a candidate setting `status`): 403 (property level).
++  const forbidden = forbiddenCandidateFields(actor, Object.keys(body.data));
++  if (forbidden.length > 0) {
++    return deny(requestId, {
++      actor,
++      resource: "candidate",
++      resourceId: id,
++      action: `update_fields:${forbidden.join(",")}`,
++    });
++  }
++
++  const updated = await updateCandidate(actor, id, body.data);
++  if (!updated) {
++    return deny(requestId, { actor, resource: "candidate", resourceId: id, action: "update" });
++  }
++  return NextResponse.json(updated, { headers: { "Cache-Control": "private, no-store" } });
++});
++
++export const DELETE = withAuth(async (_req, { actor, params, requestId }) => {
++  const id = parseId(params.id);
++  if (!id) return badRequest(requestId);
++
++  const deleted = await deleteCandidate(actor, id);
++  if (!deleted) {
++    return deny(requestId, { actor, resource: "candidate", resourceId: id, action: "delete" });
++  }
++  return new NextResponse(null, { status: 204 });
++});
+diff --git a/app/api/candidates/route.test.ts b/app/api/candidates/route.test.ts
+new file mode 100644
+index 0000000..b73c80b
+--- /dev/null
++++ b/app/api/candidates/route.test.ts
+@@ -0,0 +1,86 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/prisma", () => ({ prisma: { user: { findUnique: vi.fn() } } }));
++vi.mock("@/lib/audit", () => ({ writeAudit: vi.fn() }));
++vi.mock("@/lib/denial-rate-limit", () => ({ recordDenial: vi.fn(), isBlocked: vi.fn() }));
++vi.mock("@/lib/dal/candidates", () => ({ listCandidates: vi.fn(), createCandidate: vi.fn() }));
++
++import { isBlocked } from "@/lib/denial-rate-limit";
++import { listCandidates, createCandidate } from "@/lib/dal/candidates";
++import { GET, POST } from "./route";
++import { loginAs, req, ctx, USER_ID } from "@/tests/helpers/route-test-utils";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  mocked(isBlocked).mockResolvedValue(false);
++});
++
++describe("GET /api/candidates", () => {
++  it("401 when unauthenticated", async () => {
++    loginAs(null);
++    const res = await GET(req("GET", "/api/candidates"), ctx());
++    expect(res.status).toBe(401);
++    expect(listCandidates).not.toHaveBeenCalled();
++  });
++
++  it("lists through the DAL as the session actor, with a default page size", async () => {
++    loginAs("a@example.com");
++    mocked(listCandidates).mockResolvedValue({ items: [], nextCursor: null });
++    const res = await GET(req("GET", "/api/candidates"), ctx());
++    expect(res.status).toBe(200);
++    expect(listCandidates).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID }), { limit: 25 });
++  });
++
++  it("rejects page sizes above the cap (no 'dump everything')", async () => {
++    loginAs("a@example.com");
++    const res = await GET(req("GET", "/api/candidates?limit=1000"), ctx());
++    expect(res.status).toBe(400);
++    expect(listCandidates).not.toHaveBeenCalled();
++  });
++
++  it("rejects unknown status filters and malformed cursors", async () => {
++    loginAs("a@example.com");
++    expect((await GET(req("GET", "/api/candidates?status=HACKED"), ctx())).status).toBe(400);
++    expect((await GET(req("GET", "/api/candidates?cursor=not-a-uuid"), ctx())).status).toBe(400);
++  });
++});
++
++describe("POST /api/candidates", () => {
++  it("creates through the DAL; ownership is not taken from the body", async () => {
++    loginAs("a@example.com");
++    mocked(createCandidate).mockResolvedValue({ id: USER_ID, fullName: "Asha" });
++    const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha" } }), ctx());
++    expect(res.status).toBe(201);
++    expect(createCandidate).toHaveBeenCalledWith(expect.objectContaining({ id: USER_ID }), { fullName: "Asha" });
++  });
++
++  it("400 when the body tries to set ownerId, email or status", async () => {
++    loginAs("a@example.com");
++    for (const extra of [{ ownerId: "x" }, { email: "b@example.com" }, { status: "OFFER" }]) {
++      const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha", ...extra } }), ctx());
++      expect(res.status).toBe(400);
++    }
++    expect(createCandidate).not.toHaveBeenCalled();
++  });
++
++  it("403 when the role may not create candidates", async () => {
++    loginAs("r@example.com", "RECRUITER");
++    mocked(createCandidate).mockResolvedValue(null);
++    const res = await POST(req("POST", "/api/candidates", { body: { fullName: "Asha" } }), ctx());
++    expect(res.status).toBe(403);
++  });
++
++  it("403 for a cross-site POST", async () => {
++    loginAs("a@example.com");
++    const res = await POST(
++      req("POST", "/api/candidates", { body: { fullName: "Asha" }, headers: { "sec-fetch-site": "cross-site" } }),
++      ctx()
++    );
++    expect(res.status).toBe(403);
++    expect(createCandidate).not.toHaveBeenCalled();
++  });
++});
+diff --git a/app/api/candidates/route.ts b/app/api/candidates/route.ts
+index edaea7c..b487e17 100644
+--- a/app/api/candidates/route.ts
++++ b/app/api/candidates/route.ts
+@@ -1,12 +1,41 @@
+-import { prisma } from "@/lib/prisma";
++// app/api/candidates/route.ts  (collection endpoint: list + create)
++//
++// The list endpoint is the most common BOLA leak: [id] is fixed but GET /api/candidates
++// still returns everyone. All data access goes through the DAL, which scopes to the actor.
+ 
+-// VULNERABLE: lists every candidate for any caller; create trusts ownerId from the body.
++import { NextResponse } from "next/server";
++import { z } from "zod";
++import { withAuth, deny, badRequest } from "@/lib/authz";
++import { listCandidates, createCandidate } from "@/lib/dal/candidates";
++import { CANDIDATE_STATUSES } from "@/lib/policy";
+ 
+-export async function GET() {
+-  return Response.json(await prisma.candidate.findMany());
+-}
++const listQuery = z.object({
++  limit: z.coerce.number().int().min(1).max(100).default(25), // hard cap: no "dump everything"
++  cursor: z.string().uuid().optional(),
++  status: z.enum(CANDIDATE_STATUSES).optional(),
++});
+ 
+-export async function POST(req: Request) {
+-  const data = await req.json();
+-  return Response.json(await prisma.candidate.create({ data }), { status: 201 });
+-}
++export const GET = withAuth(async (req, { actor, requestId }) => {
++  const q = listQuery.safeParse(Object.fromEntries(new URL(req.url).searchParams));
++  if (!q.success) return badRequest(requestId);
++
++  const result = await listCandidates(actor, q.data);
++  return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
++});
++
++const createSchema = z
++  .object({
++    fullName: z.string().min(1).max(200),
++    phone: z.string().max(30).optional(),
++  })
++  .strict(); // ownerId / email / status in the body -> 400
++
++export const POST = withAuth(async (req, { actor, requestId }) => {
++  const body = createSchema.safeParse(await req.json().catch(() => null));
++  if (!body.success) return badRequest(requestId);
++
++  const created = await createCandidate(actor, body.data);
++  if (!created) return deny(requestId, { actor, resource: "candidate", action: "create" });
++
++  return NextResponse.json(created, { status: 201 });
++});
+diff --git a/app/api/health/route.ts b/app/api/health/route.ts
+new file mode 100644
+index 0000000..7d62b3d
+--- /dev/null
++++ b/app/api/health/route.ts
+@@ -0,0 +1,6 @@
++import { NextResponse } from "next/server";
++
++// Public by design (see PUBLIC_API in middleware.ts). Returns no data about users or the database.
++export function GET() {
++  return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
++}
+diff --git a/docs/BOLA-hardening-checklist.md b/docs/BOLA-hardening-checklist.md
+new file mode 100644
+index 0000000..f641611
+--- /dev/null
++++ b/docs/BOLA-hardening-checklist.md
+@@ -0,0 +1,63 @@
++# BOLA / IDOR Hardening Checklist (Next.js + Node.js)
++
++## Where each control lives
++
++| File | Purpose |
++|---|---|
++| `lib/authz.ts` | `withAuth` (session -> actor, 401, CSRF, role gate, throttle, safe errors), `deny`, `parseId` |
++| `lib/scope.ts` | `scopeCandidates()`: the object-level WHERE (id AND owner / assignment) |
++| `lib/policy.ts` | role -> action matrix, per-role writable fields, strict patch schema |
++| `lib/dal/*` | the only code allowed to query owned data; role check + scope + RLS context + field allow-list |
++| `lib/db-actor.ts`, `prisma/rls.sql`, `prisma/app-role.sql` | database-level enforcement (row-level security, least-privilege role) |
++| `lib/csrf.ts`, `middleware.ts` | same-origin check for writes; edge 401 gate and security headers (not authorization) |
++| `lib/audit.ts`, `lib/log.ts`, `lib/alert.ts`, `lib/denial-rate-limit.ts` | append-only audit trail, redacted logs, alerts, enumeration throttle |
++| `lib/crypto.ts` | AES-256-GCM field encryption for recruiter notes |
++| `scripts/check-unscoped-queries.mjs`, `scripts/check-route-tests.mjs` | CI guards against regressions |
++| `app/api/**/route.test.ts`, `lib/**/*.test.ts`, `tests/integration/` | unit tests and real-Postgres integration tests |
++
++## Code rules (apply to every endpoint)
++
++1. **Identity from the session only.** Never read user id/email from query, body, headers, or path.
++2. **Authorize in the query.** `findFirst({ where: scope(actor, { id }) })`, not fetch-then-compare.
++3. **Writes use `updateMany` / `deleteMany` with the scope**, and treat `count === 0` as denied.
++4. **Authorize the parent, derive the child.** Notes, documents, resumes, comments, exports.
++5. **One response for "missing" and "not yours"** (403). No 404-vs-403 oracle.
++6. **Allow-list fields** with `select` / DTOs. Never `return row`.
++7. **`.strict()` zod schemas** on input to block mass-assignment (`ownerId`, `role`, `isAdmin`).
++8. **Cap list sizes** and paginate; filters narrow the scope, never replace it.
++9. **Never expose internal keys** (storage keys, tenant ids) in responses.
++10. **Generic errors out, detailed errors to logs** with a request id.
++
++## Other places BOLA hides (audit these)
++
++- **Server Actions** and **Route Handlers** that call the same DB code: guard them identically.
++- **Server Components** that fetch by `params.id` and render: the page needs the same scoped query.
++- **GraphQL / tRPC resolvers**: authorize per resolver and per nested field, not just at the root query.
++- **Bulk endpoints** (`POST /export { ids: [...] }`): scope the whole id array, and fail if any id is out of scope.
++- **Search/autocomplete** endpoints returning other users' names or emails.
++- **Webhooks and background jobs** acting on ids from a queue: re-check ownership in the worker.
++- **File storage**: private buckets only, short-lived signed URLs, unguessable keys.
++- **Caching**: `Cache-Control: private, no-store` on user data; never cache per-user responses on a shared CDN key.
++- **Method gaps**: a guarded GET with an unguarded PUT/DELETE/OPTIONS on the same path.
++- **Old API versions** (`/api/v1/...`) that still run the vulnerable handler.
++
++## Recommended hardening, in priority order (items 1-8 are implemented in this repo)
++
++1. **Postgres RLS** (`prisma/rls.sql`, `lib/db-actor.ts`): the database becomes the last line of defense.
++2. **Upgrade Next.js** to a version patched for CVE-2025-29927 and don't rely on middleware for authorization.
++3. **Centralize**: one `scope*()` helper per model; ban raw `prisma.<model>.findUnique({ where: { id } })` on owned tables.
++4. **CI lint rule** to catch regressions, e.g. fail the build on:
++   `grep -rnE "prisma\.(candidate|document|note)\.(findUnique|update|delete)\(" app/ --include=*.ts`
++   (use ESLint `no-restricted-syntax` for a sturdier version).
++5. **Two-user integration tests for every route** (seed user A + B, assert B gets 403 on A's id). Generate them from your route list so new routes can't ship without one.
++6. **Audit logging** of denials plus alerts on `bola_enumeration_suspected`.
++7. **Rate limit** per actor and per IP (Redis/Upstash), stricter on auth and lookup endpoints.
++8. **Short session lifetimes + revocation**: re-checking `disabled` on each request (done in `resolveActor`) means a fired recruiter loses access immediately.
++9. **Switch to UUIDv4/cuid IDs** if you have sequential integers. This slows enumeration but is not a fix by itself.
++10. **Automated testing in CI**: run OWASP ZAP or Schemathesis against staging with two user tokens; Autorize (Burp) for manual testing.
++
++## Rollout notes
++
++- Roll out the scoped-query change behind the existing response shape first, then remove the old endpoints.
++- Expect some legit clients to start getting 403s (they were relying on leaked access). Check the `authz_denied` logs for the first week.
++- Rotate any exposed signed URLs or storage keys that were previously returned in API responses.
+diff --git a/docs/DATA-PROTECTION.md b/docs/DATA-PROTECTION.md
+new file mode 100644
+index 0000000..5d3888b
+--- /dev/null
++++ b/docs/DATA-PROTECTION.md
+@@ -0,0 +1,31 @@
++# Handling candidate data as personal data
++
++Resumes, names, emails and phone numbers are personal data. This repository gives you technical
++controls; it does not make you compliant on its own. Have the legal obligations that apply to you
++reviewed by a qualified adviser. If you process data about people in India, that includes India's
++Digital Personal Data Protection Act, 2023 and its rules, which are being phased in, so check
++current requirements.
++
++## Technical controls included
++
++| Concern | Control | Where |
++|---|---|---|
++| Only the right people read the data | Query scoping, RLS, role and field-level policy | `lib/scope.ts`, `prisma/rls.sql`, `lib/policy.ts` |
++| Sensitive free text exposed by a DB dump or backup | AES-256-GCM field encryption for `recruiterNotes` (key in `FIELD_ENCRYPTION_KEY`) | `lib/crypto.ts` |
++| Resume files | Private bucket, 60-second signed URLs, storage key never sent to clients | `lib/storage.ts`, resume route |
++| PII ending up in logs | Key-based and email-pattern redaction in every structured log line | `lib/log.ts` |
++| Evidence of misuse | Append-only audit trail of denied access, with alerting hook | `lib/audit.ts`, `lib/alert.ts` |
++| Data kept longer than needed | Retention job for stale rejected candidates | `scripts/purge-stale-candidates.mjs` |
++| Erasure on request | `DELETE /api/candidates/[id]` by the owner (or an admin) | `app/api/candidates/[id]/route.ts` |
++
++## What you still need to decide or do
++
++- **Encryption at rest** for the database volume, backups and the bucket (managed Postgres and S3 offer it; turn it on).
++- **Key management:** store `FIELD_ENCRYPTION_KEY` in a secrets manager, rotate it, and plan re-encryption (the `v1:` prefix lets you add a `v2`).
++- **Encrypt more fields** (phone, email) if your risk assessment calls for it. Note that encrypted columns can't be searched or indexed directly.
++- **Retention period:** set `RETENTION_DAYS` with legal/HR input, schedule the job, and add a bucket lifecycle rule so resume files expire with the record.
++- **Erasure completeness:** deletion must also cover backups, analytics, caches and processors on whatever schedule your policy states.
++- **Notice and consent:** privacy notice, lawful basis or consent capture, and a way for people to access and correct their data.
++- **Breach response:** who is told, by when, and how. The audit log and alerts help you detect; they are not a process.
++- **Processor agreements** with your cloud, email and analytics vendors.
++- **Access reviews:** periodically review who has the RECRUITER and ADMIN roles and which recruiters are assigned to which candidates.
+diff --git a/docs/REPO-SETTINGS.md b/docs/REPO-SETTINGS.md
+new file mode 100644
+index 0000000..1466f9a
+--- /dev/null
++++ b/docs/REPO-SETTINGS.md
+@@ -0,0 +1,41 @@
++# Repository settings to turn on after you push
++
++Files in the repo (`.github/workflows`, `dependabot.yml`, `CODEOWNERS`) do half the job. These
++switches live in GitHub's settings and cannot be committed.
++
++## 1. Code security features (Settings -> Code security)
++
++Enable: Dependency graph, Dependabot alerts, Dependabot security updates, Secret scanning, and
++**Push protection** (blocks a push that contains a detected secret). CodeQL runs from
++`.github/workflows/codeql.yml`; no extra setup is needed on public repositories.
++
++## 2. Branch protection for `main`
++
++Require the CI checks, a pull request, and code-owner review. With the GitHub CLI:
++
++```bash
++OWNER=<your-username>; REPO=bola-guard-nextjs
++gh api -X PUT "repos/$OWNER/$REPO/branches/main/protection" --input - <<'JSON'
++{
++  "required_status_checks": { "strict": true, "contexts": ["test", "integration", "rls", "analyze", "gitleaks"] },
++  "enforce_admins": true,
++  "required_pull_request_reviews": { "required_approving_review_count": 1, "require_code_owner_reviews": true },
++  "restrictions": null
++}
++JSON
++```
++
++Run it after the workflows have executed at least once, so the check names exist. Branch protection
++on private repositories requires a paid GitHub plan; public repositories can use it for free.
++If you work alone, set `required_approving_review_count` to 0 (GitHub does not let you approve your own PR).
++
++## 3. CODEOWNERS
++
++Replace `@your-username` in `.github/CODEOWNERS` with your handle or a team. Without a valid
++owner the rule does nothing.
++
++## 4. Local pre-commit hook
++
++`npm install` points git at `.githooks/`. It runs the authorization lint and, if installed,
++[gitleaks](https://github.com/gitleaks/gitleaks) on staged changes. A hook is a convenience, not a
++control: the CI jobs are what actually gate merges.
+diff --git a/docs/VERIFICATION.md b/docs/VERIFICATION.md
+new file mode 100644
+index 0000000..a6b999c
+--- /dev/null
++++ b/docs/VERIFICATION.md
+@@ -0,0 +1,44 @@
++# What has been verified, and what has not
++
++This repository was authored in an environment with **no access to the npm registry** (no `npm install`),
++so the standard toolchain (Vitest, Next.js, Prisma, Docker/Testcontainers) could not be run there. Instead
++the code was checked in the ways that were available. Read this before trusting any "green" claim.
++
++## Verified
++
++| Check | How | Result |
++|---|---|---|
++| Authorization lints | `node scripts/check-unscoped-queries.mjs`, `node scripts/check-route-tests.mjs` (plus negative cases that must fail) | pass |
++| Types | TypeScript 6.0.3 `tsc` over every `.ts` file, with typed stand-ins for Next, next-auth, Prisma, vitest | 0 errors |
++| Unit tests (77) | The real test files run against the **real** route, guard, policy, scope, DAL, CSRF, crypto, log, throttle and middleware code, with real `zod`, under a small Vitest-compatible shim | 77 passed |
++| Do the tests have teeth? | 21 deliberate vulnerabilities reintroduced one at a time (drop the owner filter, drop the 401, loosen the schema, leak errors, disable CSRF, ...) | 21/21 caught |
++| Database enforcement | `scripts/verify-rls.sh` against a real PostgreSQL 16: 21 checks as the restricted `app_user` role (cross-user read/update/delete/insert blocked, fail-closed with no actor, recruiter assignment, admin, append-only audit table) | 21/21 pass |
++| Do the SQL checks have teeth? | Policies broken one at a time (select/insert/delete open, RLS disabled, SQL syntax error) | all caught |
++| Config files | YAML (workflows, dependabot), JSON (`package.json`), shell and Node syntax | valid |
++
++One RLS mutation, "UPDATE WITH CHECK open", is not caught, and that is expected: PostgreSQL also checks the
++new row against the SELECT policy, which independently blocks handing a row to someone who cannot see it. The
++UPDATE `WITH CHECK` stays as an explicit second layer.
++
++## Not verified (run these yourself)
++
++| Not run | Why it matters |
++|---|---|
++| `npm test` under real Vitest | The shim approximates Vitest. A real run may reveal differences (mock hoisting, fake timers). |
++| `npm run typecheck` with the real Prisma client and Next types | Stand-ins mirror the generated Prisma shapes but are not the generated types. Expect small fixes (for example Prisma JSON input types). |
++| `next build` | Next's generated route-type checks and bundling were not exercised. |
++| `npm run test:integration` | Needs Docker. It drives the real route handlers against a real database through Prisma; the SQL half of this is covered by `verify-rls.sh`, the Prisma half is not. |
++| Real NextAuth sign-in flow | Sessions are mocked in tests. |
++| Upstash Redis and Slack alert integrations | Only the failure path (fail-open) is tested. |
++| S3 signed URLs | The signing helper is mocked in tests. |
++
++## Suggested first run
++
++```bash
++npm install
++npx prisma generate
++npm run lint:authz && npm run typecheck && npm test
++npx prisma migrate dev --name init          # or: npx prisma db push
++DATABASE_URL=<scratch superuser url> npm run verify:rls
++npm run test:integration                     # Docker required
++```
+diff --git a/examples/vulnerable/exploit.test.ts b/examples/vulnerable/exploit.test.ts
+new file mode 100644
+index 0000000..29a77bc
+--- /dev/null
++++ b/examples/vulnerable/exploit.test.ts
+@@ -0,0 +1,61 @@
++// Side by side: the vulnerable handler leaks user B's record to user A; the real data-access
++// layer, running against the same data, does not. The fake DB below applies simple `where`
++// filters (id / ownerId), so the real scopeCandidates() output is what decides the outcome.
++
++import { describe, it, expect, vi } from "vitest";
++
++type Row = { id: string; ownerId: string; fullName: string; email: string; phone: string | null; status: string; updatedAt: Date; resumeKey: string };
++
++const { rows, tx } = vi.hoisted(() => {
++  const rows: Row[] = [
++    { id: "cand-A", ownerId: "user-A", fullName: "Asha (A)", email: "a@example.com", phone: null, status: "NEW", updatedAt: new Date(), resumeKey: "k-a" },
++    { id: "cand-B", ownerId: "user-B", fullName: "Bharat (B)", email: "b@example.com", phone: "999", status: "NEW", updatedAt: new Date(), resumeKey: "k-b" },
++  ];
++  const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
++    Object.entries(where).every(([k, v]) => row[k] === v);
++  const tx = {
++    $queryRaw: async () => [],
++    candidate: {
++      findUnique: async ({ where }: { where: Record<string, unknown> }) => rows.find((r) => matches(r, where)) ?? null,
++      findFirst: async ({ where, select }: { where: Record<string, unknown>; select: Record<string, boolean> }) => {
++        const row = rows.find((r) => matches(r, where));
++        if (!row) return null;
++        return Object.fromEntries(Object.keys(select).map((k) => [k, (row as Record<string, unknown>)[k]]));
++      },
++    },
++  };
++  return { rows, tx };
++});
++vi.mock("@/lib/prisma", () => ({
++  prisma: { $transaction: (cb: (t: typeof tx) => unknown) => cb(tx) },
++}));
++
++import { vulnerableGet } from "./vulnerable-route";
++import { getCandidate } from "@/lib/dal/candidates";
++
++const userA = { id: "user-A", email: "a@example.com", role: "USER" } as const;
++
++describe("BOLA: vulnerable vs fixed", () => {
++  it("VULNERABLE: user A reads user B's record just by changing the id", async () => {
++    const res = await vulnerableGet(tx, "cand-B");
++    const body = await res.json();
++    expect(body.fullName).toBe("Bharat (B)");
++    expect(body.email).toBe("b@example.com");
++    expect(body.resumeKey).toBe("k-b"); // internal field leaked too
++  });
++
++  it("FIXED: the same request through the DAL returns nothing for user A", async () => {
++    expect(await getCandidate(userA, "cand-B")).toBeNull();
++  });
++
++  it("FIXED: user A still reads their own record, without internal fields", async () => {
++    const own = await getCandidate(userA, "cand-A");
++    expect(own).toMatchObject({ id: "cand-A", fullName: "Asha (A)" });
++    expect(own).not.toHaveProperty("resumeKey");
++    expect(own).not.toHaveProperty("ownerId");
++  });
++
++  it("sanity: both records exist", () => {
++    expect(rows).toHaveLength(2);
++  });
++});
+diff --git a/examples/vulnerable/vulnerable-route.ts b/examples/vulnerable/vulnerable-route.ts
+new file mode 100644
+index 0000000..bc92c5a
+--- /dev/null
++++ b/examples/vulnerable/vulnerable-route.ts
+@@ -0,0 +1,19 @@
++// ============================================================================
++// INTENTIONALLY VULNERABLE: a counter-example for teaching and for the exploit test.
++// Never import this from app/ or lib/. It exists only so you can SEE the bug the rest of
++// the repository fixes.
++//
++// What's wrong, in one handler:
++//   - no authentication: it never asks who is calling
++//   - no ownership check: any id returns any record
++//   - returns the whole row, including internal fields
++// ============================================================================
++
++type Db = {
++  candidate: { findUnique(args: { where: { id: string } }): Promise<unknown> };
++};
++
++export async function vulnerableGet(db: Db, id: string): Promise<Response> {
++  const candidate = await db.candidate.findUnique({ where: { id } });
++  return Response.json(candidate);
++}
+diff --git a/lib/alert.ts b/lib/alert.ts
+new file mode 100644
+index 0000000..2ecceac
+--- /dev/null
++++ b/lib/alert.ts
+@@ -0,0 +1,18 @@
++// lib/alert.ts
++// Optional security alerting. Set ALERT_WEBHOOK_URL to a Slack-compatible incoming webhook.
++// Alerting must never break or slow a request, so failures are swallowed.
++
++export async function notifySecurity(event: string, details: Record<string, unknown>) {
++  const url = process.env.ALERT_WEBHOOK_URL;
++  if (!url) return;
++  try {
++    await fetch(url, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({ text: `[security] ${event} ${JSON.stringify(details)}` }),
++      signal: AbortSignal.timeout(3000),
++    });
++  } catch {
++    /* intentionally ignored */
++  }
++}
+diff --git a/lib/audit.ts b/lib/audit.ts
+new file mode 100644
+index 0000000..4b2e161
+--- /dev/null
++++ b/lib/audit.ts
+@@ -0,0 +1,37 @@
++// lib/audit.ts
++// Writes security events to stdout (redacted) AND to the AuditLog table.
++// app_user is granted INSERT only on AuditLog (see prisma/app-role.sql), so a compromised
++// app cannot rewrite history. Failures never propagate into the request.
++
++import type { Prisma } from "@prisma/client";
++import { prisma } from "@/lib/prisma";
++import { logEvent, errorFields } from "@/lib/log";
++
++export type AuditEntry = {
++  event: string;
++  requestId: string;
++  actorId?: string;
++  resource?: string;
++  resourceId?: string;
++  action?: string;
++  meta?: Record<string, unknown>;
++};
++
++export async function writeAudit(entry: AuditEntry): Promise<void> {
++  logEvent("warn", entry.event, { ...entry });
++  try {
++    await prisma.auditLog.create({
++      data: {
++        event: entry.event,
++        requestId: entry.requestId,
++        actorId: entry.actorId,
++        resource: entry.resource,
++        resourceId: entry.resourceId,
++        action: entry.action,
++        meta: (entry.meta ?? undefined) as Prisma.InputJsonValue | undefined,
++      },
++    });
++  } catch (err) {
++    logEvent("error", "audit_write_failed", errorFields(err));
++  }
++}
+diff --git a/lib/authz.ts b/lib/authz.ts
+new file mode 100644
+index 0000000..e9ef8b3
+--- /dev/null
++++ b/lib/authz.ts
+@@ -0,0 +1,167 @@
++// lib/authz.ts
++// Central guard for Next.js (App Router) + Prisma + NextAuth (JWT sessions).
++// Principle: identity ALWAYS comes from the verified session, never from the request
++// (no ?email=, no body fields, no client-supplied userId). Object access is decided
++// by the database query itself (lib/scope.ts), reached through lib/dal/*.
++
++import { NextRequest, NextResponse } from "next/server";
++import { getServerSession } from "next-auth/next";
++import { randomUUID } from "crypto";
++import { z } from "zod";
++import { authOptions } from "@/lib/auth-options";
++import { prisma } from "@/lib/prisma";
++import { recordDenial, isBlocked } from "@/lib/denial-rate-limit";
++import { writeAudit } from "@/lib/audit";
++import { isCrossSiteWrite } from "@/lib/csrf";
++import { logEvent, errorFields } from "@/lib/log";
++
++export type Role = "USER" | "RECRUITER" | "ADMIN";
++
++export type Actor = {
++  id: string;
++  email: string;
++  role: Role;
++};
++
++/* ---------- Uniform, non-leaky responses ---------- */
++
++type Status = 400 | 401 | 403 | 429 | 500;
++
++function errorResponse(status: Status, code: string, requestId: string) {
++  // Fixed bodies only: no stack traces, no Prisma messages, no table/column names,
++  // no hint about whether the resource exists.
++  const messages: Record<string, string> = {
++    bad_request: "Invalid request.",
++    unauthenticated: "Authentication required.",
++    forbidden: "You do not have access to this resource.",
++    rate_limited: "Too many requests. Please try again later.",
++    internal: "Something went wrong.",
++  };
++  return NextResponse.json(
++    { error: { code, message: messages[code] ?? messages.internal, requestId } },
++    {
++      status,
++      headers: {
++        "Cache-Control": "no-store",
++        "X-Request-Id": requestId,
++        ...(status === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
++        ...(status === 429 ? { "Retry-After": "60" } : {}),
++      },
++    }
++  );
++}
++
++/* ---------- Identity ---------- */
++
++/**
++ * Resolve the caller from the verified session (JWT/cookie validated by NextAuth).
++ * The email comes from the signed token; the DB lookup supplies the canonical
++ * user id and role, so a stale or tampered claim can't elevate privileges, and a
++ * disabled account loses access on its very next request.
++ */
++export async function resolveActor(): Promise<Actor | null> {
++  const session = await getServerSession(authOptions);
++  const email = session?.user?.email?.trim().toLowerCase();
++  if (!email) return null;
++
++  const user = await prisma.user.findUnique({
++    where: { email },
++    select: { id: true, email: true, role: true, disabled: true },
++  });
++  if (!user || user.disabled) return null;
++  return { id: user.id, email: user.email, role: user.role as Role };
++}
++
++/* ---------- Input validation ---------- */
++
++const idSchema = z.string().uuid(); // use cuid()/nanoid check if that's your ID format
++
++export function parseId(raw: unknown): string | null {
++  const r = idSchema.safeParse(raw);
++  return r.success ? r.data : null;
++}
++
++/* ---------- Route wrapper ---------- */
++
++// Next.js 15 passes params as a Promise of string | string[] | undefined values (catch-all segments).
++type Ctx = { params: Promise<Record<string, string | string[] | undefined>> };
++type Handler = (
++  req: NextRequest,
++  args: { actor: Actor; params: Record<string, string>; requestId: string }
++) => Promise<Response>;
++
++const REQUEST_ID_RE = /^[\w-]{8,64}$/;
++
++/**
++ * withAuth: same-origin check for writes, authenticates, applies the optional role gate
++ * (function-level), throttles enumeration, resolves params, and converts every failure
++ * into a safe response.
++ *
++ * Usage: export const GET = withAuth(async (req, { actor, params }) => { ... });
++ *        export const POST = withAuth(handler, { roles: ["ADMIN"] });
++ */
++export function withAuth(handler: Handler, opts: { roles?: readonly Role[] } = {}) {
++  return async (req: NextRequest, ctx: Ctx): Promise<Response> => {
++    const incomingId = req.headers.get("x-request-id");
++    const requestId = incomingId && REQUEST_ID_RE.test(incomingId) ? incomingId : randomUUID();
++
++    try {
++      if (isCrossSiteWrite(req)) {
++        void writeAudit({ event: "csrf_blocked", requestId, action: req.method });
++        return errorResponse(403, "forbidden", requestId);
++      }
++
++      const actor = await resolveActor();
++      if (!actor) return errorResponse(401, "unauthenticated", requestId);
++
++      // Actors who keep probing IDs they don't own get throttled.
++      if (await isBlocked(actor.id)) return errorResponse(429, "rate_limited", requestId);
++
++      if (opts.roles && !opts.roles.includes(actor.role)) {
++        return deny(requestId, {
++          actor,
++          resource: new URL(req.url).pathname,
++          action: req.method,
++        });
++      }
++
++      // Handlers only deal with single-segment params; anything else is not a valid id and is dropped
++      // (parseId() then rejects the missing value with 400).
++      const rawParams = await ctx.params;
++      const params: Record<string, string> = {};
++      for (const [k, v] of Object.entries(rawParams ?? {})) if (typeof v === "string") params[k] = v;
++
++      return await handler(req, { actor, params, requestId });
++    } catch (err) {
++      // Full detail goes to (redacted) server logs only, correlated by requestId.
++      logEvent("error", "unhandled_error", { requestId, ...errorFields(err) });
++      return errorResponse(500, "internal", requestId);
++    }
++  };
++}
++
++/** 403 for "not found" and "not yours" alike. Pass `audit` so the denial is recorded and counted. */
++export const deny = (
++  requestId: string,
++  audit?: { actor: Actor; resource: string; resourceId?: string; action: string }
++) => {
++  if (audit) {
++    void recordDenial(audit.actor.id);
++    void writeAudit({
++      event: "authz_denied",
++      requestId,
++      actorId: audit.actor.id,
++      resource: audit.resource,
++      resourceId: audit.resourceId,
++      action: audit.action,
++    });
++  }
++  return errorResponse(403, "forbidden", requestId);
++};
++
++export const badRequest = (requestId: string) => errorResponse(400, "bad_request", requestId);
++export const notFound = (requestId: string) =>
++  NextResponse.json(
++    { error: { code: "not_found", message: "Not found.", requestId } },
++    { status: 404, headers: { "Cache-Control": "no-store", "X-Request-Id": requestId } }
++  );
+diff --git a/lib/crypto.test.ts b/lib/crypto.test.ts
+new file mode 100644
+index 0000000..ff3388c
+--- /dev/null
++++ b/lib/crypto.test.ts
+@@ -0,0 +1,33 @@
++import { describe, it, expect, beforeAll } from "vitest";
++import { encryptField, decryptField } from "./crypto";
++
++beforeAll(() => {
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString("base64");
++});
++
++describe("field encryption", () => {
++  it("round-trips and never stores plaintext", () => {
++    const stored = encryptField("confidential note");
++    expect(stored).not.toContain("confidential");
++    expect(decryptField(stored)).toBe("confidential note");
++  });
++
++  it("uses a fresh IV each time", () => {
++    expect(encryptField("same")).not.toBe(encryptField("same"));
++  });
++
++  it("detects tampering", () => {
++    const parts = encryptField("hello").split(":");
++    parts[3] = Buffer.from("tampered").toString("base64");
++    expect(() => decryptField(parts.join(":"))).toThrow();
++  });
++
++  it("rejects unknown formats and a missing/short key", () => {
++    expect(() => decryptField("plaintext")).toThrow(/format/);
++    process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(8).toString("base64");
++    expect(() => encryptField("x")).toThrow(/32 bytes/);
++    delete process.env.FIELD_ENCRYPTION_KEY;
++    expect(() => encryptField("x")).toThrow(/not set/);
++    process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString("base64");
++  });
++});
+diff --git a/lib/crypto.ts b/lib/crypto.ts
+new file mode 100644
+index 0000000..e948883
+--- /dev/null
++++ b/lib/crypto.ts
+@@ -0,0 +1,33 @@
++// lib/crypto.ts
++// Application-level field encryption (AES-256-GCM) for especially sensitive columns
++// such as recruiterNotes. Database/disk encryption at rest is still recommended; this adds
++// protection against DB dumps, backups and over-broad read access.
++//
++// Key: FIELD_ENCRYPTION_KEY = 32 random bytes, base64 (openssl rand -base64 32).
++// Format: v1:<iv>:<tag>:<ciphertext>  (versioned so keys/algorithms can be rotated later)
++
++import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
++
++function getKey(): Buffer {
++  const b64 = process.env.FIELD_ENCRYPTION_KEY;
++  if (!b64) throw new Error("FIELD_ENCRYPTION_KEY is not set");
++  const key = Buffer.from(b64, "base64");
++  if (key.length !== 32) throw new Error("FIELD_ENCRYPTION_KEY must decode to 32 bytes");
++  return key;
++}
++
++export function encryptField(plain: string): string {
++  const iv = randomBytes(12);
++  const cipher = createCipheriv("aes-256-gcm", getKey(), iv);
++  const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
++  const tag = cipher.getAuthTag();
++  return ["v1", iv.toString("base64"), tag.toString("base64"), ct.toString("base64")].join(":");
++}
++
++export function decryptField(stored: string): string {
++  const [version, iv, tag, ct] = stored.split(":");
++  if (version !== "v1" || !iv || !tag || !ct) throw new Error("Unrecognized ciphertext format");
++  const decipher = createDecipheriv("aes-256-gcm", getKey(), Buffer.from(iv, "base64"));
++  decipher.setAuthTag(Buffer.from(tag, "base64"));
++  return Buffer.concat([decipher.update(Buffer.from(ct, "base64")), decipher.final()]).toString("utf8");
++}
+diff --git a/lib/csrf.test.ts b/lib/csrf.test.ts
+new file mode 100644
+index 0000000..cfdf840
+--- /dev/null
++++ b/lib/csrf.test.ts
+@@ -0,0 +1,27 @@
++import { describe, it, expect } from "vitest";
++import { isCrossSiteWrite } from "./csrf";
++
++const r = (method: string, headers: Record<string, string> = {}) =>
++  new Request("http://localhost/api/x", { method, headers: { host: "localhost", ...headers } });
++
++describe("isCrossSiteWrite", () => {
++  it("never blocks safe methods", () => {
++    expect(isCrossSiteWrite(r("GET", { origin: "https://evil.example" }))).toBe(false);
++    expect(isCrossSiteWrite(r("HEAD"))).toBe(false);
++  });
++
++  it("allows same-origin writes", () => {
++    expect(isCrossSiteWrite(r("POST", { origin: "http://localhost" }))).toBe(false);
++  });
++
++  it("blocks writes whose Origin is another site", () => {
++    expect(isCrossSiteWrite(r("POST", { origin: "https://evil.example" }))).toBe(true);
++    expect(isCrossSiteWrite(r("DELETE", { origin: "https://localhost.evil.example" }))).toBe(true);
++  });
++
++  it("without Origin, blocks Sec-Fetch-Site: cross-site but allows same-origin and non-browser clients", () => {
++    expect(isCrossSiteWrite(r("PATCH", { "sec-fetch-site": "cross-site" }))).toBe(true);
++    expect(isCrossSiteWrite(r("PATCH", { "sec-fetch-site": "same-origin" }))).toBe(false);
++    expect(isCrossSiteWrite(r("PATCH"))).toBe(false);
++  });
++});
+diff --git a/lib/csrf.ts b/lib/csrf.ts
+new file mode 100644
+index 0000000..4b24b82
+--- /dev/null
++++ b/lib/csrf.ts
+@@ -0,0 +1,34 @@
++// lib/csrf.ts
++// Custom Route Handlers using cookie sessions get no automatic CSRF protection.
++// For state-changing methods we require the request to be same-origin:
++//   - If an Origin header is present it must match this site.
++//   - If it is absent, Sec-Fetch-Site must not say "cross-site".
++// Pair this with SameSite=Lax (NextAuth default) session cookies.
++
++const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
++
++function allowedOrigins(req: Request): Set<string> {
++  const allowed = new Set<string>();
++  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
++  if (host) {
++    allowed.add(`https://${host}`);
++    if (process.env.NODE_ENV !== "production") allowed.add(`http://${host}`);
++  }
++  if (process.env.NEXTAUTH_URL) {
++    try {
++      allowed.add(new URL(process.env.NEXTAUTH_URL).origin);
++    } catch {
++      /* ignore malformed NEXTAUTH_URL */
++    }
++  }
++  return allowed;
++}
++
++export function isCrossSiteWrite(req: Request): boolean {
++  if (SAFE_METHODS.has(req.method.toUpperCase())) return false;
++
++  const origin = req.headers.get("origin");
++  if (origin) return !allowedOrigins(req).has(origin);
++
++  return req.headers.get("sec-fetch-site") === "cross-site";
++}
+diff --git a/lib/dal/candidates.test.ts b/lib/dal/candidates.test.ts
+new file mode 100644
+index 0000000..fb47bad
+--- /dev/null
++++ b/lib/dal/candidates.test.ts
+@@ -0,0 +1,151 @@
++// DAL unit tests: the query is scoped to the actor, runs inside an actor-aware transaction,
++// returns role-appropriate fields, and encrypts/decrypts internal notes.
++
++import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
++
++const { tx } = vi.hoisted(() => ({
++  tx: {
++    $queryRaw: vi.fn(),
++    candidate: {
++      findFirst: vi.fn(),
++      findMany: vi.fn(),
++      create: vi.fn(),
++      updateMany: vi.fn(),
++      deleteMany: vi.fn(),
++    },
++  },
++}));
++vi.mock("@/lib/prisma", () => ({ prisma: { $transaction: vi.fn() } }));
++
++import { prisma } from "@/lib/prisma";
++import {
++  getCandidate,
++  listCandidates,
++  createCandidate,
++  updateCandidate,
++  deleteCandidate,
++  getResumeKey,
++} from "./candidates";
++
++const USER = { id: "u-1", email: "u@example.com", role: "USER" } as const;
++const RECRUITER = { id: "r-1", email: "r@example.com", role: "RECRUITER" } as const;
++const ADMIN = { id: "a-1", email: "a@example.com", role: "ADMIN" } as const;
++const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++
++beforeAll(() => {
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
++});
++
++beforeEach(() => {
++  vi.resetAllMocks();
++  m(prisma.$transaction).mockImplementation((cb: (t: typeof tx) => unknown) => cb(tx));
++});
++
++describe("actor-aware transaction (RLS wiring)", () => {
++  it("sets app.user_id / app.role before any query runs", async () => {
++    m(tx.candidate.findFirst).mockResolvedValue(null);
++    await getCandidate(USER, "c-1");
++    const [, ...values] = m(tx.$queryRaw).mock.calls[0];
++    expect(values).toEqual([USER.id, USER.role]);
++    expect(m(tx.$queryRaw).mock.invocationCallOrder[0]).toBeLessThan(
++      m(tx.candidate.findFirst).mock.invocationCallOrder[0]
++    );
++  });
++});
++
++describe("object-level scoping", () => {
++  beforeEach(() => {
++    m(tx.candidate.findFirst).mockResolvedValue(null);
++    m(tx.candidate.updateMany).mockResolvedValue({ count: 0 });
++    m(tx.candidate.deleteMany).mockResolvedValue({ count: 0 });
++    m(tx.candidate.findMany).mockResolvedValue([]);
++  });
++
++  it("USER: id AND ownerId", async () => {
++    await getCandidate(USER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++  });
++
++  it("RECRUITER: only assigned candidates", async () => {
++    await getCandidate(RECRUITER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({
++      id: "c-1",
++      recruiters: { some: { userId: "r-1" } },
++    });
++  });
++
++  it("ADMIN: unscoped", async () => {
++    await getCandidate(ADMIN, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1" });
++  });
++
++  it("lists, updates, deletes and resume lookups are scoped too", async () => {
++    await listCandidates(USER, { limit: 10, status: "NEW" });
++    await updateCandidate(USER, "c-1", { fullName: "x" });
++    await deleteCandidate(USER, "c-1");
++    await getResumeKey(USER, "c-1");
++    expect(m(tx.candidate.findMany).mock.calls[0][0].where).toEqual({ status: "NEW", ownerId: "u-1" });
++    expect(m(tx.candidate.updateMany).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++    expect(m(tx.candidate.deleteMany).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].where).toEqual({ id: "c-1", ownerId: "u-1" });
++  });
++
++  it("a filter can narrow but never widen the scope (client cannot override ownerId)", async () => {
++    await listCandidates(USER, { limit: 10 });
++    expect(m(tx.candidate.findMany).mock.calls[0][0].where).toEqual({ ownerId: "u-1" });
++  });
++
++  it("returns null / false when nothing matched", async () => {
++    expect(await getCandidate(USER, "c-1")).toBeNull();
++    expect(await updateCandidate(USER, "c-1", { fullName: "x" })).toBeNull();
++    expect(await deleteCandidate(USER, "c-1")).toBe(false);
++    expect(await getResumeKey(USER, "c-1")).toBeNull();
++  });
++});
++
++describe("function-level checks short-circuit before touching the database", () => {
++  it("recruiters cannot create or delete", async () => {
++    expect(await createCandidate(RECRUITER, { fullName: "x" })).toBeNull();
++    expect(await deleteCandidate(RECRUITER, "c-1")).toBe(false);
++    expect(prisma.$transaction).not.toHaveBeenCalled();
++  });
++});
++
++describe("create stamps ownership from the actor", () => {
++  it("uses the session's id and email", async () => {
++    m(tx.candidate.create).mockResolvedValue({ id: "c-9", fullName: "Asha", email: USER.email, phone: null, status: "NEW", updatedAt: new Date() });
++    await createCandidate(USER, { fullName: "Asha" });
++    expect(m(tx.candidate.create).mock.calls[0][0].data).toEqual({
++      fullName: "Asha",
++      email: "u@example.com",
++      ownerId: "u-1",
++    });
++  });
++});
++
++describe("property-level visibility and encryption", () => {
++  const baseRow = { id: "c-1", fullName: "Asha", email: "x@example.com", phone: null, status: "NEW", updatedAt: new Date() };
++
++  it("USER never selects recruiterNotes", async () => {
++    m(tx.candidate.findFirst).mockResolvedValue(baseRow);
++    const view = await getCandidate(USER, "c-1");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].select).not.toHaveProperty("recruiterNotes");
++    expect(view).not.toHaveProperty("recruiterNotes");
++  });
++
++  it("RECRUITER selects recruiterNotes, stored encrypted, returned decrypted", async () => {
++    m(tx.candidate.updateMany).mockResolvedValue({ count: 1 });
++    m(tx.candidate.findFirst).mockImplementation(async () => ({
++      ...baseRow,
++      recruiterNotes: m(tx.candidate.updateMany).mock.calls[0][0].data.recruiterNotes,
++    }));
++
++    const view = await updateCandidate(RECRUITER, "c-1", { recruiterNotes: "strong communicator" });
++
++    const stored = m(tx.candidate.updateMany).mock.calls[0][0].data.recruiterNotes as string;
++    expect(stored.startsWith("v1:")).toBe(true);
++    expect(stored).not.toContain("strong communicator");
++    expect(m(tx.candidate.findFirst).mock.calls[0][0].select).toHaveProperty("recruiterNotes");
++    expect(view).toMatchObject({ recruiterNotes: "strong communicator" });
++  });
++});
+diff --git a/lib/dal/candidates.ts b/lib/dal/candidates.ts
+new file mode 100644
+index 0000000..c110f18
+--- /dev/null
++++ b/lib/dal/candidates.ts
+@@ -0,0 +1,142 @@
++// lib/dal/candidates.ts
++// Data-access layer for candidates. This is the ONLY place routes, Server Components and
++// Server Actions may reach candidate rows (scripts/check-unscoped-queries.mjs bans importing
++// prisma from app/). Every function:
++//   1. checks the action is allowed for the actor's role (function level),
++//   2. runs inside withActorDb so Postgres RLS also knows the actor (database level),
++//   3. scopes the query to the actor (object level),
++//   4. returns only the fields the role may see (property level).
++// "Not found" and "not yours" are both reported as null/false so callers can't tell them apart.
++// `server-only` makes importing this from a Client Component a build error.
++
++import "server-only";
++import type { Prisma } from "@prisma/client";
++import type { Actor } from "@/lib/authz";
++import { scopeCandidates } from "@/lib/scope";
++import { withActorDb } from "@/lib/db-actor";
++import { can, type CandidatePatch, CANDIDATE_STATUSES } from "@/lib/policy";
++import { encryptField, decryptField } from "@/lib/crypto";
++
++type Status = (typeof CANDIDATE_STATUSES)[number];
++
++const BASE_SELECT = {
++  id: true,
++  fullName: true,
++  email: true,
++  phone: true,
++  status: true,
++  updatedAt: true,
++} as const;
++
++const FULL_SELECT = { ...BASE_SELECT, recruiterNotes: true } as const;
++
++/** Internal notes are only selected for roles allowed to read them. */
++const selectFor = (actor: Actor) =>
++  (can(actor, "candidate:read_notes") ? FULL_SELECT : BASE_SELECT) as typeof FULL_SELECT;
++
++type Row = {
++  id: string;
++  fullName: string;
++  email: string;
++  phone: string | null;
++  status: Status;
++  updatedAt: Date;
++  recruiterNotes?: string | null;
++};
++
++function toView(row: Row) {
++  const { recruiterNotes, ...rest } = row;
++  if (recruiterNotes === undefined) return rest; // role may not see notes: key stays absent
++  return { ...rest, recruiterNotes: recruiterNotes ? decryptField(recruiterNotes) : null };
++}
++
++export async function getCandidate(actor: Actor, id: string) {
++  if (!can(actor, "candidate:read")) return null;
++  return withActorDb(actor, async (tx) => {
++    const row = await tx.candidate.findFirst({
++      where: scopeCandidates(actor, { id }),
++      select: selectFor(actor),
++    });
++    return row ? toView(row as Row) : null;
++  });
++}
++
++export async function listCandidates(
++  actor: Actor,
++  opts: { limit: number; cursor?: string; status?: Status }
++) {
++  if (!can(actor, "candidate:read")) return { items: [], nextCursor: null };
++  const { limit, cursor, status } = opts;
++  return withActorDb(actor, async (tx) => {
++    const rows = await tx.candidate.findMany({
++      where: scopeCandidates(actor, status ? { status } : {}),
++      select: selectFor(actor),
++      orderBy: { id: "asc" },
++      take: limit + 1,
++      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
++    });
++    const hasMore = rows.length > limit;
++    const page = hasMore ? rows.slice(0, limit) : rows;
++    return {
++      items: page.map((r) => toView(r as Row)),
++      nextCursor: hasMore ? page[page.length - 1].id : null,
++    };
++  });
++}
++
++export async function createCandidate(actor: Actor, data: { fullName: string; phone?: string }) {
++  if (!can(actor, "candidate:create")) return null;
++  return withActorDb(actor, async (tx) => {
++    // Ownership and email come from the session, never from the request body.
++    const row = await tx.candidate.create({
++      data: { ...data, email: actor.email, ownerId: actor.id },
++      select: selectFor(actor),
++    });
++    return toView(row as Row);
++  });
++}
++
++/** `data` must already be filtered through the actor's writable fields (see lib/policy.ts). */
++export async function updateCandidate(actor: Actor, id: string, data: CandidatePatch) {
++  if (!can(actor, "candidate:update")) return null;
++
++  const patch: Prisma.CandidateUpdateManyMutationInput = { ...data };
++  if (typeof data.recruiterNotes === "string") patch.recruiterNotes = encryptField(data.recruiterNotes);
++
++  return withActorDb(actor, async (tx) => {
++    // updateMany + scoped WHERE: the write itself is authorization-checked atomically.
++    const { count } = await tx.candidate.updateMany({
++      where: scopeCandidates(actor, { id }),
++      data: patch,
++    });
++    if (count === 0) return null;
++
++    const row = await tx.candidate.findFirst({
++      where: scopeCandidates(actor, { id }),
++      select: selectFor(actor),
++    });
++    return row ? toView(row as Row) : null;
++  });
++}
++
++export async function deleteCandidate(actor: Actor, id: string): Promise<boolean> {
++  if (!can(actor, "candidate:delete")) return false;
++  return withActorDb(actor, async (tx) => {
++    const { count } = await tx.candidate.deleteMany({
++      where: scopeCandidates(actor, { id }),
++    });
++    return count > 0;
++  });
++}
++
++/** Internal storage key for the resume; never returned to clients, only used to sign a URL. */
++export async function getResumeKey(actor: Actor, id: string): Promise<string | null> {
++  if (!can(actor, "candidate:read")) return null;
++  return withActorDb(actor, async (tx) => {
++    const row = await tx.candidate.findFirst({
++      where: scopeCandidates(actor, { id }),
++      select: { resumeKey: true },
++    });
++    return row?.resumeKey ?? null;
++  });
++}
+diff --git a/lib/dal/users.ts b/lib/dal/users.ts
+new file mode 100644
+index 0000000..70e5acd
+--- /dev/null
++++ b/lib/dal/users.ts
+@@ -0,0 +1,21 @@
++// lib/dal/users.ts
++// Admin-only user operations. Function-level authorization lives here as well as on the route
++// (defense in depth: a Server Action calling this directly is still checked).
++
++import "server-only";
++import type { Actor } from "@/lib/authz";
++import { prisma } from "@/lib/prisma";
++import { can } from "@/lib/policy";
++
++export type DisableResult = "ok" | "forbidden" | "self" | "not_found";
++
++export async function disableUser(actor: Actor, targetId: string): Promise<DisableResult> {
++  if (!can(actor, "user:disable")) return "forbidden";
++  if (actor.id === targetId) return "self"; // don't let an admin lock themselves out
++
++  const { count } = await prisma.user.updateMany({
++    where: { id: targetId },
++    data: { disabled: true },
++  });
++  return count > 0 ? "ok" : "not_found";
++}
+diff --git a/lib/db-actor.ts b/lib/db-actor.ts
+new file mode 100644
+index 0000000..5b76b8f
+--- /dev/null
++++ b/lib/db-actor.ts
+@@ -0,0 +1,21 @@
++// lib/db-actor.ts
++// Runs a unit of work inside a transaction whose DB session knows who the actor is, so
++// Postgres row-level security (prisma/rls.sql) enforces ownership even if application
++// code forgets a scope. set_config(..., true) is transaction-local: it cannot leak to the
++// next request that reuses the pooled connection.
++
++import type { Prisma } from "@prisma/client";
++import { prisma } from "@/lib/prisma";
++import type { Actor } from "@/lib/authz";
++
++export type Tx = Prisma.TransactionClient;
++
++export async function withActorDb<T>(
++  actor: Pick<Actor, "id" | "role">,
++  fn: (tx: Tx) => Promise<T>
++): Promise<T> {
++  return prisma.$transaction(async (tx) => {
++    await tx.$queryRaw`SELECT set_config('app.user_id', ${actor.id}, true), set_config('app.role', ${actor.role}, true)`;
++    return fn(tx);
++  });
++}
+diff --git a/lib/denial-rate-limit.test.ts b/lib/denial-rate-limit.test.ts
+new file mode 100644
+index 0000000..27a5838
+--- /dev/null
++++ b/lib/denial-rate-limit.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("@/lib/log", () => ({ logEvent: vi.fn(), errorFields: () => ({}) }));
++vi.mock("@/lib/alert", () => ({ notifySecurity: vi.fn() }));
++
++import { recordDenial, isBlocked, __resetDenialStoreForTests } from "./denial-rate-limit";
++import { notifySecurity } from "@/lib/alert";
++
++beforeEach(() => {
++  delete process.env.UPSTASH_REDIS_REST_URL;
++  delete process.env.UPSTASH_REDIS_REST_TOKEN;
++  __resetDenialStoreForTests();
++  vi.clearAllMocks();
++});
++
++describe("denial throttle (in-memory store)", () => {
++  it("is not blocked at first", async () => {
++    expect(await isBlocked("actor-1")).toBe(false);
++  });
++
++  it("blocks an actor after too many denials and alerts exactly once at the threshold", async () => {
++    for (let i = 0; i < 25; i++) await recordDenial("actor-1");
++    expect(await isBlocked("actor-1")).toBe(true);
++    expect(notifySecurity).toHaveBeenCalledTimes(1);
++  });
++
++  it("counts actors independently", async () => {
++    for (let i = 0; i < 25; i++) await recordDenial("actor-1");
++    expect(await isBlocked("actor-2")).toBe(false);
++  });
++
++  it("fails open when the shared store is unreachable", async () => {
++    process.env.UPSTASH_REDIS_REST_URL = "http://127.0.0.1:9";
++    process.env.UPSTASH_REDIS_REST_TOKEN = "x";
++    __resetDenialStoreForTests();
++    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
++    expect(await recordDenial("actor-1")).toEqual({ blocked: false });
++    expect(await isBlocked("actor-1")).toBe(false);
++    vi.unstubAllGlobals();
++  });
++});
+diff --git a/lib/denial-rate-limit.ts b/lib/denial-rate-limit.ts
+new file mode 100644
+index 0000000..f707864
+--- /dev/null
++++ b/lib/denial-rate-limit.ts
+@@ -0,0 +1,106 @@
++// lib/denial-rate-limit.ts
++//
++// BOLA attacks look like one user trying many IDs. Count authorization denials per actor
++// and throttle (429) when the count in a 60s window is implausible for honest use.
++//
++// Store: in-memory by default (single process / local dev). If UPSTASH_REDIS_REST_URL and
++// UPSTASH_REDIS_REST_TOKEN are set, counts are shared across instances via Upstash Redis REST.
++// Fail-open on store errors: an outage of the limiter must not take the API down. The
++// denials themselves are still enforced (403) and audited.
++
++import { notifySecurity } from "@/lib/alert";
++import { logEvent, errorFields } from "@/lib/log";
++
++const WINDOW_SECONDS = 60;
++const MAX_DENIALS = Number(process.env.DENIAL_LIMIT ?? 20);
++
++interface Store {
++  incr(key: string): Promise<number>;
++  get(key: string): Promise<number>;
++}
++
++class MemoryStore implements Store {
++  private buckets = new Map<string, { count: number; resetAt: number }>();
++
++  async incr(key: string) {
++    const now = Date.now();
++    const b = this.buckets.get(key);
++    if (!b || b.resetAt < now) {
++      this.buckets.set(key, { count: 1, resetAt: now + WINDOW_SECONDS * 1000 });
++      return 1;
++    }
++    b.count += 1;
++    return b.count;
++  }
++
++  async get(key: string) {
++    const b = this.buckets.get(key);
++    return b && b.resetAt >= Date.now() ? b.count : 0;
++  }
++}
++
++class UpstashStore implements Store {
++  constructor(private url: string, private token: string) {}
++
++  private async pipeline(commands: (string | number)[][]) {
++    const res = await fetch(`${this.url}/pipeline`, {
++      method: "POST",
++      headers: { Authorization: `Bearer ${this.token}`, "content-type": "application/json" },
++      body: JSON.stringify(commands),
++      signal: AbortSignal.timeout(1500),
++    });
++    if (!res.ok) throw new Error(`upstash responded ${res.status}`);
++    return (await res.json()) as { result: unknown }[];
++  }
++
++  async incr(key: string) {
++    const r = await this.pipeline([["INCR", key], ["EXPIRE", key, WINDOW_SECONDS, "NX"]]);
++    return Number(r[0].result);
++  }
++
++  async get(key: string) {
++    const r = await this.pipeline([["GET", key]]);
++    return Number(r[0].result ?? 0);
++  }
++}
++
++let store: Store | undefined;
++
++function getStore(): Store {
++  if (!store) {
++    const url = process.env.UPSTASH_REDIS_REST_URL;
++    const token = process.env.UPSTASH_REDIS_REST_TOKEN;
++    store = url && token ? new UpstashStore(url, token) : new MemoryStore();
++  }
++  return store;
++}
++
++const keyFor = (actorId: string) => `denials:${actorId}`;
++
++export async function recordDenial(actorId: string): Promise<{ blocked: boolean }> {
++  try {
++    const count = await getStore().incr(keyFor(actorId));
++    if (count === MAX_DENIALS) {
++      logEvent("error", "bola_enumeration_suspected", { actorId, windowSeconds: WINDOW_SECONDS });
++      void notifySecurity("bola_enumeration_suspected", { actorId, windowSeconds: WINDOW_SECONDS });
++    }
++    return { blocked: count > MAX_DENIALS };
++  } catch (err) {
++    logEvent("error", "denial_store_failed", errorFields(err));
++    return { blocked: false };
++  }
++}
++
++export async function isBlocked(actorId: string): Promise<boolean> {
++  try {
++    return (await getStore().get(keyFor(actorId))) > MAX_DENIALS;
++  } catch (err) {
++    logEvent("error", "denial_store_failed", errorFields(err));
++    return false;
++  }
++}
++
++/** Test helper: drop the cached store so env/state changes take effect. */
++export function __resetDenialStoreForTests() {
++  store = undefined;
++}
+diff --git a/lib/log.test.ts b/lib/log.test.ts
+new file mode 100644
+index 0000000..d2afc77
+--- /dev/null
++++ b/lib/log.test.ts
+@@ -0,0 +1,23 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++import { logEvent } from "./log";
++
++describe("logEvent() redaction", () => {
++  beforeEach(() => vi.resetAllMocks());
++
++  it("redacts sensitive keys and email addresses inside strings and nested objects", () => {
++    const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
++    logEvent("warn", "demo", {
++      actorId: "u-1",
++      email: "secret@example.com",
++      phone: "9999999999",
++      recruiterNotes: "private",
++      note: "contact x@y.com please",
++      nested: { token: "abc", fine: "ok", list: ["a@b.co"] },
++    });
++    const line = String(spy.mock.calls[0][0]);
++    expect(line).not.toMatch(/secret@example|9999999999|private|x@y\.com|abc|a@b\.co/);
++    const parsed = JSON.parse(line);
++    expect(parsed).toMatchObject({ level: "warn", event: "demo", actorId: "u-1" });
++    expect(parsed.nested.fine).toBe("ok");
++  });
++});
+diff --git a/lib/log.ts b/lib/log.ts
+new file mode 100644
+index 0000000..94ec60b
+--- /dev/null
++++ b/lib/log.ts
+@@ -0,0 +1,40 @@
++// lib/log.ts
++// Structured JSON logging with PII redaction. Authorization logs are security evidence,
++// but they must not become a second copy of candidate personal data.
++
++const SENSITIVE_KEY = /(email|phone|token|secret|password|authorization|cookie|notes)/i;
++const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
++
++function redact(value: unknown, depth = 0): unknown {
++  if (typeof value === "string") return value.replace(EMAIL_RE, "[email]");
++  if (value === null || typeof value !== "object" || depth > 3) return value;
++  if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1));
++  return Object.fromEntries(
++    Object.entries(value as Record<string, unknown>).map(([k, v]) => [
++      k,
++      SENSITIVE_KEY.test(k) ? "[redacted]" : redact(v, depth + 1),
++    ])
++  );
++}
++
++export function logEvent(
++  level: "info" | "warn" | "error",
++  event: string,
++  fields: Record<string, unknown> = {}
++) {
++  const line = JSON.stringify({
++    level,
++    event,
++    at: new Date().toISOString(),
++    ...(redact(fields) as Record<string, unknown>),
++  });
++  if (level === "error") console.error(line);
++  else if (level === "warn") console.warn(line);
++  else console.log(line);
++}
++
++export function errorFields(err: unknown) {
++  return err instanceof Error
++    ? { name: err.name, message: err.message, stack: err.stack }
++    : { message: String(err) };
++}
+diff --git a/lib/policy.test.ts b/lib/policy.test.ts
+new file mode 100644
+index 0000000..a820ae1
+--- /dev/null
++++ b/lib/policy.test.ts
+@@ -0,0 +1,47 @@
++import { describe, it, expect } from "vitest";
++import { can, forbiddenCandidateFields, candidatePatchSchema } from "./policy";
++
++describe("can() action matrix (function-level)", () => {
++  it("only admins may disable users", () => {
++    expect(can({ role: "ADMIN" }, "user:disable")).toBe(true);
++    expect(can({ role: "RECRUITER" }, "user:disable")).toBe(false);
++    expect(can({ role: "USER" }, "user:disable")).toBe(false);
++  });
++
++  it("internal notes are hidden from the candidate", () => {
++    expect(can({ role: "USER" }, "candidate:read_notes")).toBe(false);
++    expect(can({ role: "RECRUITER" }, "candidate:read_notes")).toBe(true);
++  });
++
++  it("recruiters cannot create or delete candidates", () => {
++    expect(can({ role: "RECRUITER" }, "candidate:create")).toBe(false);
++    expect(can({ role: "RECRUITER" }, "candidate:delete")).toBe(false);
++  });
++});
++
++describe("forbiddenCandidateFields() (property-level writes)", () => {
++  it("candidates may edit only name and phone", () => {
++    expect(forbiddenCandidateFields({ role: "USER" }, ["fullName", "phone"])).toEqual([]);
++    expect(forbiddenCandidateFields({ role: "USER" }, ["fullName", "status", "recruiterNotes"])).toEqual(["status", "recruiterNotes"]);
++  });
++
++  it("recruiters may edit only status and notes", () => {
++    expect(forbiddenCandidateFields({ role: "RECRUITER" }, ["status", "recruiterNotes"])).toEqual([]);
++    expect(forbiddenCandidateFields({ role: "RECRUITER" }, ["fullName"])).toEqual(["fullName"]);
++  });
++});
++
++describe("candidatePatchSchema (strict)", () => {
++  it("rejects keys that no role may write", () => {
++    for (const bad of [{ ownerId: "x" }, { id: "x" }, { role: "ADMIN" }, { email: "a@b.c" }, { resumeKey: "k" }]) {
++      expect(candidatePatchSchema.safeParse(bad).success).toBe(false);
++    }
++  });
++
++  it("rejects invalid values and accepts valid partial updates", () => {
++    expect(candidatePatchSchema.safeParse({ status: "HIRED" }).success).toBe(false);
++    expect(candidatePatchSchema.safeParse({ fullName: "" }).success).toBe(false);
++    expect(candidatePatchSchema.safeParse({ fullName: "Asha" }).success).toBe(true);
++    expect(candidatePatchSchema.safeParse({}).success).toBe(true);
++  });
++});
+diff --git a/lib/policy.ts b/lib/policy.ts
+new file mode 100644
+index 0000000..15abd2c
+--- /dev/null
++++ b/lib/policy.ts
+@@ -0,0 +1,63 @@
++// lib/policy.ts
++// Function-level and field-level authorization in one place.
++//
++//  - BOLA (object level):  "may this actor touch THIS record?"  -> lib/scope.ts (query scoping)
++//  - BFLA (function level): "may this role perform THIS action?" -> can()
++//  - BOPLA (property level): "may this role read/write THIS field?" -> select + writable fields
++//
++// If roles/rules grow beyond a table like this, move to a policy engine (CASL, Cerbos, OpenFGA).
++
++import { z } from "zod";
++import type { Actor } from "@/lib/authz";
++
++export type Role = Actor["role"];
++
++export type Action =
++  | "candidate:create"
++  | "candidate:read"
++  | "candidate:update"
++  | "candidate:delete"
++  | "candidate:read_notes"
++  | "user:disable";
++
++const MATRIX: Record<Action, readonly Role[]> = {
++  "candidate:create": ["USER", "ADMIN"],
++  "candidate:read": ["USER", "RECRUITER", "ADMIN"],
++  "candidate:update": ["USER", "RECRUITER", "ADMIN"],
++  "candidate:delete": ["USER", "ADMIN"],
++  "candidate:read_notes": ["RECRUITER", "ADMIN"], // internal notes are never shown to the candidate
++  "user:disable": ["ADMIN"],
++};
++
++export const can = (actor: Pick<Actor, "role">, action: Action): boolean =>
++  MATRIX[action].includes(actor.role);
++
++/* ---------- Field-level write permissions ---------- */
++
++export const CANDIDATE_STATUSES = ["NEW", "SCREENING", "INTERVIEW", "OFFER", "REJECTED"] as const;
++
++const WRITABLE_CANDIDATE_FIELDS: Record<Role, readonly string[]> = {
++  USER: ["fullName", "phone"],
++  RECRUITER: ["status", "recruiterNotes"],
++  ADMIN: ["fullName", "phone", "status", "recruiterNotes"],
++};
++
++/** Fields in `keys` that this actor is NOT allowed to write. */
++export const forbiddenCandidateFields = (actor: Pick<Actor, "role">, keys: string[]) =>
++  keys.filter((k) => !WRITABLE_CANDIDATE_FIELDS[actor.role].includes(k));
++
++/**
++ * Superset schema of every field ANY role may write. Unknown keys (ownerId, role, id, ...)
++ * fail validation outright (400); known-but-not-yours keys are rejected with 403 by the route.
++ */
++export const candidatePatchSchema = z
++  .object({
++    fullName: z.string().min(1).max(200),
++    phone: z.string().max(30),
++    status: z.enum(CANDIDATE_STATUSES),
++    recruiterNotes: z.string().max(5000).nullable(),
++  })
++  .partial()
++  .strict();
++
++export type CandidatePatch = z.infer<typeof candidatePatchSchema>;
+diff --git a/lib/scope.test.ts b/lib/scope.test.ts
+new file mode 100644
+index 0000000..d4eae60
+--- /dev/null
++++ b/lib/scope.test.ts
+@@ -0,0 +1,28 @@
++import { describe, it, expect } from "vitest";
++import { scopeCandidates } from "./scope";
++
++describe("scopeCandidates()", () => {
++  it("USER: always adds ownerId, and a caller-supplied ownerId filter cannot win", () => {
++    expect(scopeCandidates({ id: "u1", role: "USER" }, { id: "c1" })).toEqual({ id: "c1", ownerId: "u1" });
++    // even if a filter tried to name another owner, the actor's id overwrites it
++    expect(scopeCandidates({ id: "u1", role: "USER" }, { ownerId: "someone-else" })).toEqual({ ownerId: "u1" });
++  });
++
++  it("RECRUITER: restricted to assigned candidates", () => {
++    expect(scopeCandidates({ id: "r1", role: "RECRUITER" }, { id: "c1" })).toEqual({
++      id: "c1",
++      recruiters: { some: { userId: "r1" } },
++    });
++  });
++
++  it("ADMIN: unrestricted, filters pass through", () => {
++    expect(scopeCandidates({ id: "a1", role: "ADMIN" }, { id: "c1" })).toEqual({ id: "c1" });
++    expect(scopeCandidates({ id: "a1", role: "ADMIN" })).toEqual({});
++  });
++
++  it("does not mutate the caller's filter object", () => {
++    const filter = { id: "c1" };
++    scopeCandidates({ id: "u1", role: "USER" }, filter);
++    expect(filter).toEqual({ id: "c1" });
++  });
++});
+diff --git a/lib/scope.ts b/lib/scope.ts
+new file mode 100644
+index 0000000..c526658
+--- /dev/null
++++ b/lib/scope.ts
+@@ -0,0 +1,21 @@
++// lib/scope.ts
++// Ownership scoping: builds the Prisma `where` that limits results to what the actor may see.
++// Use on EVERY query against owned tables (single record, lists, updates, deletes, counts).
++// Because authorization is part of the query there is no "fetch first, check later" gap.
++// Add one scope<Model>() per owned model and list the model in scripts/check-unscoped-queries.mjs.
++
++import type { Prisma } from "@prisma/client";
++import type { Actor } from "@/lib/authz";
++
++export function scopeCandidates(
++  actor: Pick<Actor, "id" | "role">,
++  where: Prisma.CandidateWhereInput = {}
++): Prisma.CandidateWhereInput {
++  if (actor.role === "ADMIN") return where;
++  if (actor.role === "RECRUITER") {
++    // Recruiters only see candidates they are assigned to.
++    return { ...where, recruiters: { some: { userId: actor.id } } };
++  }
++  // Candidates (regular users) only ever see their own record.
++  return { ...where, ownerId: actor.id };
++}
+diff --git a/middleware.test.ts b/middleware.test.ts
+new file mode 100644
+index 0000000..78fb53b
+--- /dev/null
++++ b/middleware.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect, vi, beforeEach } from "vitest";
++
++vi.mock("next-auth/jwt", () => ({ getToken: vi.fn() }));
++
++import { getToken } from "next-auth/jwt";
++import { NextRequest } from "next/server";
++import { middleware, config } from "./middleware";
++
++const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
++const call = (path: string) => middleware(new NextRequest(`http://localhost${path}`));
++
++beforeEach(() => vi.resetAllMocks());
++
++describe("edge middleware (first gate only, not authorization)", () => {
++  it("401s unauthenticated /api calls with a generic body and security headers", async () => {
++    mocked(getToken).mockResolvedValue(null);
++    const res = await call("/api/candidates");
++    expect(res.status).toBe(401);
++    expect(await res.text()).not.toMatch(/prisma|stack|candidate/i);
++    expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
++    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
++    expect(res.headers.get("WWW-Authenticate")).toBe("Bearer");
++  });
++
++  it("lets signed-in callers through, still adding headers", async () => {
++    mocked(getToken).mockResolvedValue({ email: "a@example.com" });
++    const res = await call("/api/candidates");
++    expect(res.status).toBe(200);
++    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
++  });
++
++  it("keeps the auth and health endpoints public", async () => {
++    mocked(getToken).mockResolvedValue(null);
++    expect((await call("/api/auth/signin")).status).toBe(200);
++    expect((await call("/api/health")).status).toBe(200);
++  });
++
++  it("only runs on API routes", () => {
++    expect(config.matcher).toEqual(["/api/:path*"]);
++  });
++});
+diff --git a/middleware.ts b/middleware.ts
+new file mode 100644
+index 0000000..84eeb7a
+--- /dev/null
++++ b/middleware.ts
+@@ -0,0 +1,44 @@
++// middleware.ts  (project root)
++//
++// Edge-level gate: rejects unauthenticated calls to /api/* early and adds security headers.
++// This is DEFENSE IN DEPTH ONLY. Middleware cannot check object ownership (no DB access
++// at the edge, and CVE-2025-29927 showed middleware can be bypassed on unpatched Next.js
++// versions). Per-route withAuth + the data-access layer remain the real authorization.
++
++import { NextResponse, type NextRequest } from "next/server";
++import { getToken } from "next-auth/jwt";
++
++const PUBLIC_API = [/^\/api\/auth\//, /^\/api\/health$/];
++
++function harden(res: NextResponse) {
++  res.headers.set("X-Content-Type-Options", "nosniff");
++  res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
++  res.headers.set("X-Frame-Options", "DENY");
++  // This API serves JSON only: no scripts, styles, frames or subresources are ever needed.
++  res.headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
++  res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
++  if (process.env.NODE_ENV === "production") {
++    res.headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
++  }
++  return res;
++}
++
++export async function middleware(req: NextRequest) {
++  const { pathname } = req.nextUrl;
++
++  if (pathname.startsWith("/api/") && !PUBLIC_API.some((r) => r.test(pathname))) {
++    const token = await getToken({ req, secret: process.env.NEXTAUTH_SECRET });
++    if (!token?.email) {
++      return harden(
++        NextResponse.json(
++          { error: { code: "unauthenticated", message: "Authentication required." } },
++          { status: 401, headers: { "Cache-Control": "no-store", "WWW-Authenticate": "Bearer" } }
++        )
++      );
++    }
++  }
++
++  return harden(NextResponse.next());
++}
++
++export const config = { matcher: ["/api/:path*"] };
+diff --git a/package.json b/package.json
+index 11f63ab..73facf8 100644
+--- a/package.json
++++ b/package.json
+@@ -1,13 +1,46 @@
+ {
+   "name": "bola-guard-nextjs",
+-  "version": "0.1.0",
++  "version": "0.2.0",
+   "private": true,
+-  "scripts": { "dev": "next dev", "build": "prisma generate && next build", "typecheck": "tsc --noEmit" },
++  "description": "Reference implementation: fixing BOLA/IDOR in Next.js route handlers with a guarded data-access layer, session-scoped queries, field-level policy, uniform 401/403 responses, and Postgres RLS.",
++  "license": "MIT",
++  "scripts": {
++    "dev": "next dev",
++    "build": "prisma generate && next build",
++    "start": "next start",
++    "typecheck": "tsc --noEmit",
++    "test": "vitest run",
++    "test:watch": "vitest",
++    "test:integration": "vitest run --config vitest.integration.config.ts",
++    "lint:authz": "node scripts/check-unscoped-queries.mjs && node scripts/check-route-tests.mjs",
++    "retention:purge": "node scripts/purge-stale-candidates.mjs",
++    "db:generate": "prisma generate",
++    "db:migrate": "prisma migrate dev",
++    "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
++    "verify:rls": "bash scripts/verify-rls.sh"
++  },
+   "dependencies": {
+-    "@aws-sdk/client-s3": "^3.700.0", "@aws-sdk/s3-request-presigner": "^3.700.0",
+-    "@prisma/client": "^6.0.0", "next": "^15.2.3", "next-auth": "^4.24.11",
+-    "react": "^19.0.0", "react-dom": "^19.0.0"
++    "@aws-sdk/client-s3": "^3.700.0",
++    "@aws-sdk/s3-request-presigner": "^3.700.0",
++    "@prisma/client": "^6.0.0",
++    "next": "^15.2.3",
++    "next-auth": "^4.24.11",
++    "react": "^19.0.0",
++    "react-dom": "^19.0.0",
++    "server-only": "^0.0.1",
++    "zod": "^3.23.8"
++  },
++  "devDependencies": {
++    "@testcontainers/postgresql": "^10.13.0",
++    "@types/node": "^22.0.0",
++    "@types/pg": "^8.11.0",
++    "@types/react": "^19.0.0",
++    "pg": "^8.13.0",
++    "prisma": "^6.0.0",
++    "typescript": "^5.6.0",
++    "vitest": "^2.1.0"
+   },
+-  "devDependencies": { "@types/node": "^22.0.0", "@types/react": "^19.0.0", "prisma": "^6.0.0", "typescript": "^5.6.0" },
+-  "engines": { "node": ">=20" }
++  "engines": {
++    "node": ">=20"
++  }
+ }
+diff --git a/prisma/app-role.sql b/prisma/app-role.sql
+new file mode 100644
+index 0000000..c7606ea
+--- /dev/null
++++ b/prisma/app-role.sql
+@@ -0,0 +1,27 @@
++-- ============================================================================
++-- Least-privilege application role.
++--
++-- Run migrations as the table owner / admin role; run the app as app_user.
++-- app_user is NOT a superuser and has NOBYPASSRLS, so prisma/rls.sql applies to it.
++--
++-- Change the password immediately (ALTER ROLE app_user PASSWORD '...') and use it in DATABASE_URL.
++-- ============================================================================
++
++DO $$
++BEGIN
++  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
++    CREATE ROLE app_user LOGIN PASSWORD 'change-me'
++      NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
++  END IF;
++END
++$$;
++
++GRANT USAGE ON SCHEMA public TO app_user;
++GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
++GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_user;
++
++ALTER DEFAULT PRIVILEGES IN SCHEMA public
++  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;
++
++-- The audit trail is append-only for the application: a compromised app can't rewrite history.
++REVOKE UPDATE, DELETE ON "AuditLog" FROM app_user;
+diff --git a/prisma/rls.sql b/prisma/rls.sql
+new file mode 100644
+index 0000000..56e6367
+--- /dev/null
++++ b/prisma/rls.sql
+@@ -0,0 +1,82 @@
++-- ============================================================================
++-- Postgres Row-Level Security for "Candidate"
++--
++-- The database enforces ownership even if a future route forgets scopeCandidates().
++-- Apply AFTER the tables exist (prisma migrate / db push), and run prisma/app-role.sql so the
++-- application connects as a role that is subject to these policies.
++--
++-- The app sets the actor per transaction (lib/db-actor.ts):
++--   SELECT set_config('app.user_id', '<uuid>', true), set_config('app.role', 'USER', true);
++-- If those settings are missing, every comparison is NULL/false: the policies FAIL CLOSED.
++--
++-- Roles: ADMIN sees everything; owners see their own rows; RECRUITER sees rows they are
++-- assigned to via "CandidateRecruiter". The app must connect as a non-superuser role
++-- WITHOUT BYPASSRLS (superusers and BYPASSRLS roles skip every policy).
++-- ============================================================================
++
++ALTER TABLE "Candidate" ENABLE ROW LEVEL SECURITY;
++ALTER TABLE "Candidate" FORCE ROW LEVEL SECURITY;  -- applies to the table owner too
++
++-- Idempotent re-runs
++DROP POLICY IF EXISTS candidate_select ON "Candidate";
++DROP POLICY IF EXISTS candidate_insert ON "Candidate";
++DROP POLICY IF EXISTS candidate_update ON "Candidate";
++DROP POLICY IF EXISTS candidate_delete ON "Candidate";
++
++CREATE POLICY candidate_select ON "Candidate"
++  FOR SELECT
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  );
++
++CREATE POLICY candidate_insert ON "Candidate"
++  FOR INSERT
++  WITH CHECK (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++  );
++
++-- Recruiters may update candidates they are assigned to (the app limits which columns, see lib/policy.ts).
++CREATE POLICY candidate_update ON "Candidate"
++  FOR UPDATE
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  )
++  WITH CHECK (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  );
++
++-- Only owners and admins may delete.
++CREATE POLICY candidate_delete ON "Candidate"
++  FOR DELETE
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++  );
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 2301f6a..4fdbe13 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -1,39 +1,80 @@
+-generator client { provider = "prisma-client-js" }
+-datasource db { provider = "postgresql"
+-  url = env("DATABASE_URL") }
++generator client {
++  provider = "prisma-client-js"
++}
++
++datasource db {
++  provider = "postgresql"
++  url      = env("DATABASE_URL")
++}
+ 
+-enum Role { USER RECRUITER ADMIN }
+-enum CandidateStatus { NEW SCREENING INTERVIEW OFFER REJECTED }
++enum Role {
++  USER
++  RECRUITER
++  ADMIN
++}
++
++enum CandidateStatus {
++  NEW
++  SCREENING
++  INTERVIEW
++  OFFER
++  REJECTED
++}
+ 
+ model User {
+-  id        String   @id @default(uuid())
+-  email     String   @unique
+-  role      Role     @default(USER)
+-  disabled  Boolean  @default(false)
+-  createdAt DateTime @default(now())
++  id         String   @id @default(uuid())
++  email      String   @unique
++  role       Role     @default(USER)
++  disabled   Boolean  @default(false) // flip to true to cut access immediately
++  createdAt  DateTime @default(now())
++
+   candidates  Candidate[]
+   assignments CandidateRecruiter[]
+ }
+ 
+ model Candidate {
+-  id        String          @id @default(uuid())
++  id        String          @id @default(uuid()) // unguessable ids: defense in depth, not authorization
+   ownerId   String
+   owner     User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+   fullName  String
+   email     String
+   phone     String?
+-  resumeKey String?
++  resumeKey String? // private storage key: never serialized to clients
++  recruiterNotes String? // AES-GCM ciphertext (lib/crypto.ts); only recruiters/admins can read it
+   status    CandidateStatus @default(NEW)
+   createdAt DateTime        @default(now())
+   updatedAt DateTime        @updatedAt
++
+   recruiters CandidateRecruiter[]
++
+   @@index([ownerId])
++  @@index([ownerId, status])
+ }
+ 
++// Recruiters only see candidates they are assigned to.
+ model CandidateRecruiter {
+   candidateId String
+   userId      String
+   candidate   Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+   user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
++
+   @@id([candidateId, userId])
++  @@index([userId])
++}
++
++// Append-only security trail (app_user may INSERT but not UPDATE/DELETE, see prisma/app-role.sql).
++// No foreign keys on purpose: history must survive deletion of users and candidates.
++model AuditLog {
++  id         String   @id @default(uuid())
++  at         DateTime @default(now())
++  event      String
++  requestId  String
++  actorId    String?
++  resource   String?
++  resourceId String?
++  action     String?
++  meta       Json?
++
++  @@index([actorId, at])
++  @@index([event, at])
+ }
+diff --git a/scripts/check-route-tests.mjs b/scripts/check-route-tests.mjs
+new file mode 100755
+index 0000000..4dbbbc5
+--- /dev/null
++++ b/scripts/check-route-tests.mjs
+@@ -0,0 +1,49 @@
++#!/usr/bin/env node
++// CI guard: no API route ships without its own test file.
++//
++// Every app/api/**/route.ts must have a sibling route.test.ts (copy an existing one and write the
++// user A vs user B cases). Public routes can opt out with a justification on any line of route.ts:
++//     // authz-test-exempt: <reason>
++// Framework routes (NextAuth, health check) are exempt by path.
++
++import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
++import { join, relative, dirname } from "node:path";
++
++const ROOT = process.cwd();
++const API_DIR = join(ROOT, "app", "api");
++const EXEMPT_PATHS = [/^app\/api\/auth\//, /^app\/api\/health\//];
++
++function walk(dir) {
++  let out = [];
++  let entries = [];
++  try {
++    entries = readdirSync(dir);
++  } catch {
++    return out;
++  }
++  for (const name of entries) {
++    const p = join(dir, name);
++    if (statSync(p).isDirectory()) out = out.concat(walk(p));
++    else if (name === "route.ts" || name === "route.js") out.push(p);
++  }
++  return out;
++}
++
++const missing = [];
++for (const file of walk(API_DIR)) {
++  const rel = relative(ROOT, file).replace(/\\/g, "/");
++  if (EXEMPT_PATHS.some((re) => re.test(rel))) continue;
++  if (/authz-test-exempt:\s*\S+/.test(readFileSync(file, "utf8"))) continue;
++
++  const hasTest = ["route.test.ts", "route.test.js"].some((t) => existsSync(join(dirname(file), t)));
++  if (!hasTest) missing.push(rel);
++}
++
++if (missing.length) {
++  console.error("Route test coverage check failed. These routes have no sibling route.test.ts:\n");
++  for (const f of missing) console.error("  - " + f);
++  console.error("\nAdd tests (unauthenticated -> 401, other user's id -> 403, malformed id -> 400), or mark a public route with `// authz-test-exempt: <reason>`.");
++  process.exit(1);
++}
++
++console.log("Route test coverage check passed: every protected route has a test file.");
+diff --git a/scripts/check-unscoped-queries.mjs b/scripts/check-unscoped-queries.mjs
+new file mode 100755
+index 0000000..7930533
+--- /dev/null
++++ b/scripts/check-unscoped-queries.mjs
+@@ -0,0 +1,92 @@
++#!/usr/bin/env node
++// CI guard against BOLA regressions.
++//
++// Flags Prisma calls on user-owned models that are not tied to an authorization scope:
++//   1. findUnique / update / delete by id: they cannot be scoped, so they are banned outright.
++//   2. findFirst / findMany / updateMany / deleteMany / count / aggregate whose call text
++//      (next ~400 chars) does not mention a scope helper (scope<Model>()).
++//
++// It is a heuristic lint, not a proof: keep the two-user tests as the source of truth.
++// Add models to OWNED_MODELS as you add them. To allow an audited exception, put
++// `// authz-ok: <reason>` on the line above the call.
++
++import { readdirSync, readFileSync, statSync } from "node:fs";
++import { join, relative } from "node:path";
++
++const ROOT = process.cwd();
++const SCAN_DIRS = ["app", "lib"];
++const OWNED_MODELS = ["candidate", "candidateRecruiter"];
++const BANNED = ["findUnique", "findUniqueOrThrow", "update", "delete", "upsert"];
++const NEEDS_SCOPE = ["findFirst", "findFirstOrThrow", "findMany", "updateMany", "deleteMany", "count", "aggregate", "groupBy"];
++const IGNORE_FILE = /(\.test\.|\.spec\.)/;
++const SCOPE_RE = /\bscope[A-Z]\w*\s*\(/;
++
++function walk(dir) {
++  let out = [];
++  let entries = [];
++  try {
++    entries = readdirSync(dir);
++  } catch {
++    return out;
++  }
++  for (const name of entries) {
++    const p = join(dir, name);
++    const s = statSync(p);
++    if (s.isDirectory()) out = out.concat(walk(p));
++    else if (/\.(ts|tsx|js|mjs)$/.test(name) && !IGNORE_FILE.test(name)) out.push(p);
++  }
++  return out;
++}
++
++// Blank out comments (keeping newlines and length) so example code in comments isn't linted.
++function stripComments(text) {
++  const blank = (s) => s.replace(/[^\n]/g, " ");
++  return text
++    .replace(/\/\*[\s\S]*?\*\//g, blank)
++    .replace(/(^|[^:])(\/\/[^\n]*)/g, (_, pre, c) => pre + blank(c));
++}
++
++const models = OWNED_MODELS.join("|");
++// Matches prisma.<model>.<method>( as well as tx.<model>... / db.<model>... (transaction clients).
++const callRe = new RegExp(`\\b(?:prisma|tx|db)\\.(${models})\\.(\\w+)\\s*\\(`, "g");
++const findings = [];
++
++for (const dir of SCAN_DIRS) {
++  for (const file of walk(join(ROOT, dir))) {
++    const raw = readFileSync(file, "utf8");
++    const lines = raw.split("\n"); // original lines, so `// authz-ok:` markers stay visible
++    const src = stripComments(raw); // same length/line numbers, comments blanked out
++    const rel = relative(ROOT, file).replace(/\\/g, "/");
++
++    // Architecture rule: app/ (routes, pages, server actions) must go through lib/dal, never prisma directly.
++    if (rel.startsWith("app/") && /from\s+["']@\/lib\/prisma["']/.test(src)) {
++      findings.push(`${rel}  imports @/lib/prisma directly; call a function from lib/dal instead`);
++    }
++
++    let m;
++    while ((m = callRe.exec(src)) !== null) {
++      const [, model, method] = m;
++      const lineNo = src.slice(0, m.index).split("\n").length;
++      const prevLine = lines[lineNo - 2] ?? "";
++      if (/authz-ok:/.test(prevLine)) continue;
++
++      if (BANNED.includes(method)) {
++        findings.push(`${relative(ROOT, file)}:${lineNo}  prisma.${model}.${method}() cannot be scoped; use ${method === "update" ? "updateMany" : method === "delete" ? "deleteMany" : "findFirst"} with scope<Model>()`);
++      } else if (NEEDS_SCOPE.includes(method)) {
++        const window = src.slice(m.index, m.index + 400);
++        if (!SCOPE_RE.test(window)) {
++          findings.push(`${relative(ROOT, file)}:${lineNo}  prisma.${model}.${method}() has no scope<Model>() in its where clause`);
++        }
++      }
++    }
++  }
++}
++
++if (findings.length) {
++  console.error("Authorization lint failed:\n");
++  for (const f of findings) console.error("  - " + f);
++  console.error("\nFix the query, or add `// authz-ok: <reason>` on the line above after review.");
++  process.exit(1);
++}
++
++console.log("Authorization lint passed: no unscoped queries on owned models.");
+diff --git a/scripts/purge-stale-candidates.mjs b/scripts/purge-stale-candidates.mjs
+new file mode 100755
+index 0000000..8597b1a
+--- /dev/null
++++ b/scripts/purge-stale-candidates.mjs
+@@ -0,0 +1,43 @@
++#!/usr/bin/env node
++// Data-retention job: delete REJECTED candidates not updated for RETENTION_DAYS (default 365).
++//
++//   node scripts/purge-stale-candidates.mjs --dry-run     # count only
++//   node scripts/purge-stale-candidates.mjs               # delete
++//
++// Run it on a schedule (cron / GitHub Actions / your platform's scheduler).
++//
++// IMPORTANT:
++//  - Row-level security applies to the normal app role, which would see no rows here. Set
++//    MAINTENANCE_DATABASE_URL to a dedicated maintenance role that is allowed to see them
++//    (e.g. the table owner), and keep that credential out of the web app's environment.
++//  - Private resume files live in object storage; deleting the row does not delete the object.
++//    Add a bucket lifecycle rule (or extend this script) so files expire with the record.
++//  - Choose the retention period with your legal/HR advisers; the default is only a placeholder.
++
++import { PrismaClient } from "@prisma/client";
++
++const days = Number(process.env.RETENTION_DAYS ?? 365);
++if (!Number.isFinite(days) || days < 1) {
++  console.error("RETENTION_DAYS must be a positive number");
++  process.exit(1);
++}
++
++const dryRun = process.argv.includes("--dry-run");
++const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
++const where = { status: "REJECTED", updatedAt: { lt: cutoff } };
++
++const prisma = new PrismaClient({
++  datasources: { db: { url: process.env.MAINTENANCE_DATABASE_URL ?? process.env.DATABASE_URL } },
++});
++
++try {
++  const count = await prisma.candidate.count({ where });
++  if (dryRun) {
++    console.log(`[dry-run] ${count} rejected candidate(s) older than ${days} days would be deleted.`);
++  } else {
++    const result = await prisma.candidate.deleteMany({ where });
++    console.log(`Deleted ${result.count} rejected candidate(s) older than ${days} days (cutoff ${cutoff.toISOString()}).`);
++  }
++} finally {
++  await prisma.$disconnect();
++}
+diff --git a/scripts/verify-rls.sh b/scripts/verify-rls.sh
+new file mode 100755
+index 0000000..8981ac6
+--- /dev/null
++++ b/scripts/verify-rls.sh
+@@ -0,0 +1,108 @@
++#!/usr/bin/env bash
++# Verifies prisma/app-role.sql + prisma/rls.sql against a REAL Postgres, using only `psql`.
++# No Docker, no Node. It proves the database itself enforces ownership, independent of app code.
++#
++#   1. Point DATABASE_URL at a SCRATCH database where you are a superuser/owner
++#      (this script TRUNCATES the app tables and creates the app_user role).
++#   2. Apply the schema first:   npx prisma db push --skip-generate
++#   3. Run:                      DATABASE_URL=postgresql://... bash scripts/verify-rls.sh
++#
++# Exit code 0 = every check passed.
++
++set -u
++export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"   # hide "policy does not exist" notices, keep real errors
++: "${DATABASE_URL:?set DATABASE_URL to a scratch Postgres database (superuser)}"
++cd "$(dirname "$0")/.."
++
++SU=(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tAq)
++
++A=11111111-1111-4111-8111-111111111111   # candidate user A
++B=22222222-2222-4222-8222-222222222222   # candidate user B
++R=33333333-3333-4333-8333-333333333333   # recruiter assigned to B's candidate only
++ADM=44444444-4444-4444-8444-444444444444 # admin
++CA=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa  # A's candidate
++CB=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb  # B's candidate
++
++echo "== applying role + policies (as shipped) =="
++"${SU[@]}" -f prisma/app-role.sql || { echo "FATAL: prisma/app-role.sql failed to apply"; exit 2; }
++"${SU[@]}" -f prisma/rls.sql      || { echo "FATAL: prisma/rls.sql failed to apply"; exit 2; }
++
++"${SU[@]}" <<SQL
++TRUNCATE "AuditLog", "CandidateRecruiter", "Candidate", "User" CASCADE;
++INSERT INTO "User"(id,email,role) VALUES
++  ('$A','a@x.com','USER'),('$B','b@x.com','USER'),('$R','r@x.com','RECRUITER'),('$ADM','adm@x.com','ADMIN');
++INSERT INTO "Candidate"(id,"ownerId","fullName",email,"updatedAt") VALUES
++  ('$CA','$A','Asha','a@x.com',now()),('$CB','$B','Bharat','b@x.com',now());
++INSERT INTO "CandidateRecruiter"("candidateId","userId") VALUES ('$CB','$R');
++SQL
++
++pass=0; fail=0
++check() { # check <name> <actual> <expected>
++  if [ "$2" = "$3" ]; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1   (expected '$3', got '$2')"; fail=$((fail+1)); fi
++}
++
++# Runs SQL as app_user with the given actor, inside one transaction that is never committed.
++# Prints only the output of the final statement.
++as_actor() { # as_actor <user_id> <role> <sql>
++  "${SU[@]}" 2>&1 <<SQL | tail -1
++BEGIN;
++SET LOCAL ROLE app_user;
++SELECT set_config('app.user_id','$1',true), set_config('app.role','$2',true) \g /dev/null
++$3
++SQL
++}
++# Same, but returns 1 line of text if the statement was rejected by RLS / privileges.
++rejected() { # rejected <user_id> <role> <sql>
++  "${SU[@]}" 2>&1 <<SQL | grep -oE 'row-level security|permission denied' | head -1
++BEGIN;
++SET LOCAL ROLE app_user;
++SELECT set_config('app.user_id','$1',true), set_config('app.role','$2',true) \g /dev/null
++$3
++SQL
++}
++count() { as_actor "$1" "$2" "select count(*) from \"Candidate\" $3;"; }
++
++echo "== role hardening =="
++check "app_user is not superuser and not BYPASSRLS" \
++  "$("${SU[@]}" -c "select rolsuper::text||rolbypassrls::text from pg_roles where rolname='app_user'")" "falsefalse"
++
++echo "== fail closed =="
++check "no actor set -> sees 0 rows" \
++  "$("${SU[@]}" 2>&1 <<SQL | tail -1
++BEGIN; SET LOCAL ROLE app_user;
++select count(*) from "Candidate";
++SQL
++)" "0"
++
++echo "== USER A (owner) =="
++check "A sees only own row"                       "$(as_actor $A USER "select string_agg(id,',') from \"Candidate\";")" "$CA"
++check "A cannot SELECT B's row by id"             "$(count $A USER "where id='$CB'")" "0"
++check "A UPDATE on B's row touches 0 rows"        "$(as_actor $A USER "with u as (update \"Candidate\" set \"fullName\"='pwned' where id='$CB' returning 1) select count(*) from u;")" "0"
++check "A DELETE on B's row touches 0 rows"        "$(as_actor $A USER "with d as (delete from \"Candidate\" where id='$CB' returning 1) select count(*) from d;")" "0"
++check "A cannot INSERT a row owned by B"          "$(rejected $A USER "INSERT INTO \"Candidate\"(id,\"ownerId\",\"fullName\",email,\"updatedAt\") VALUES ('x1','$B','x','x',now());")" "row-level security"
++check "A can INSERT a row owned by A"             "$(as_actor $A USER "with i as (insert into \"Candidate\"(id,\"ownerId\",\"fullName\",email,\"updatedAt\") values ('own1','$A','n','n',now()) returning 1) select count(*) from i;")" "1"
++check "A cannot hand own row to B (WITH CHECK)"   "$(rejected $A USER "UPDATE \"Candidate\" SET \"ownerId\"='$B' WHERE id='$CA';")" "row-level security"
++
++echo "== RECRUITER (assigned to B's candidate only) =="
++check "recruiter sees only the assigned candidate" "$(as_actor $R RECRUITER "select string_agg(id,',') from \"Candidate\";")" "$CB"
++check "recruiter cannot see A's candidate"         "$(count $R RECRUITER "where id='$CA'")" "0"
++check "recruiter can update assigned candidate"    "$(as_actor $R RECRUITER "with u as (update \"Candidate\" set status='SCREENING' where id='$CB' returning 1) select count(*) from u;")" "1"
++check "recruiter cannot update unassigned one"     "$(as_actor $R RECRUITER "with u as (update \"Candidate\" set status='OFFER' where id='$CA' returning 1) select count(*) from u;")" "0"
++check "recruiter cannot delete assigned candidate" "$(as_actor $R RECRUITER "with d as (delete from \"Candidate\" where id='$CB' returning 1) select count(*) from d;")" "0"
++check "RECRUITER claim without assignment sees nothing" "$(count $B RECRUITER "where id='$CA'")" "0"
++
++echo "== ADMIN and forged roles =="
++check "admin sees every row"                       "$(count $ADM ADMIN "")" "2"
++check "forged lowercase role 'admin' gets nothing" "$(count $A admin "where id='$CB'")" "0"
++
++echo "== append-only audit trail =="
++check "app_user can INSERT audit rows"  "$(as_actor $A USER "with i as (insert into \"AuditLog\"(id,event,\"requestId\") values ('al1','t','r1') returning 1) select count(*) from i;")" "1"
++check "app_user cannot UPDATE audit rows" "$(rejected $A USER "update \"AuditLog\" set event='x';")" "permission denied"
++check "app_user cannot DELETE audit rows" "$(rejected $A USER "delete from \"AuditLog\";")" "permission denied"
++
++echo "== ground truth (superuser view) =="
++check "B's row is untouched after all of A's attempts" "$("${SU[@]}" -c "select \"fullName\" from \"Candidate\" where id='$CB'")" "Bharat"
++
++echo
++echo "passed=$pass failed=$fail"
++[ "$fail" -eq 0 ]
+diff --git a/tests/helpers/route-test-utils.ts b/tests/helpers/route-test-utils.ts
+new file mode 100644
+index 0000000..aeba7ff
+--- /dev/null
++++ b/tests/helpers/route-test-utils.ts
+@@ -0,0 +1,48 @@
++// Shared helpers for route tests. Each test file must still declare its own vi.mock(...) calls
++// for "next-auth/next", "@/lib/auth-options", "@/lib/prisma", "@/lib/audit" and
++// "@/lib/denial-rate-limit"; these helpers pick up those mocks.
++
++import { vi } from "vitest";
++import { NextRequest } from "next/server";
++import { getServerSession } from "next-auth/next";
++import { prisma } from "@/lib/prisma";
++
++export const USER_ID = "11111111-1111-4111-8111-111111111111";
++export const OTHER_ID = "22222222-2222-4222-8222-222222222222"; // somebody else's record
++export const MISSING_ID = "33333333-3333-4333-8333-333333333333";
++
++type MockFn = ReturnType<typeof vi.fn>;
++
++/**
++ * Simulate a signed-in caller. `email = null` means no session at all.
++ * opts.disabled: the user row exists but the account is disabled.
++ * opts.unknownUser: the session is valid but there is no matching user row.
++ */
++export function loginAs(
++  email: string | null,
++  role: "USER" | "RECRUITER" | "ADMIN" = "USER",
++  id: string = USER_ID,
++  opts: { disabled?: boolean; unknownUser?: boolean } = {}
++) {
++  (getServerSession as unknown as MockFn).mockResolvedValue(email ? { user: { email } } : null);
++  (prisma.user.findUnique as unknown as MockFn).mockResolvedValue(
++    email && !opts.unknownUser ? { id, email, role, disabled: opts.disabled ?? false } : null
++  );
++}
++
++export function req(
++  method: string,
++  path: string,
++  opts: { body?: unknown; headers?: Record<string, string> } = {}
++) {
++  return new NextRequest(`http://localhost${path}`, {
++    method,
++    headers: {
++      ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
++      ...opts.headers,
++    },
++    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
++  });
++}
++
++export const ctx = (params: Record<string, string> = {}) => ({ params: Promise.resolve(params) });
+diff --git a/tests/integration/bola.int.test.ts b/tests/integration/bola.int.test.ts
+new file mode 100644
+index 0000000..2611310
+--- /dev/null
++++ b/tests/integration/bola.int.test.ts
+@@ -0,0 +1,245 @@
++// Integration tests against a REAL Postgres (Testcontainers): real schema, real RLS policies,
++// real least-privilege role. Requires Docker.   Run: npm run test:integration
++//
++// What this proves that mocked tests can't:
++//   - the scoped queries return/affect the right rows,
++//   - RLS independently blocks cross-user access (and fails closed with no actor set),
++//   - recruiterNotes are stored encrypted,
++//   - a disabled user is locked out on the next request.
++
++import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
++import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
++import { Client } from "pg";
++import { execSync } from "node:child_process";
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { NextRequest } from "next/server";
++
++vi.mock("next-auth/next", () => ({ getServerSession: vi.fn() }));
++vi.mock("@/lib/auth-options", () => ({ authOptions: {} }));
++
++const A = "11111111-1111-4111-8111-111111111111"; // candidate user A
++const B = "22222222-2222-4222-8222-222222222222"; // candidate user B
++const R = "33333333-3333-4333-8333-333333333333"; // recruiter assigned to B's candidate only
++const ADM = "44444444-4444-4444-8444-444444444444"; // admin
++const CA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // A's candidate record
++const CB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // B's candidate record
++
++const root = path.resolve(__dirname, "../..");
++
++let container: StartedPostgreSqlContainer;
++let admin: Client; // superuser connection: seeding and ground-truth checks
++let appUrl: string;
++let getServerSession: ReturnType<typeof vi.fn>;
++let idRoute: typeof import("@/app/api/candidates/[id]/route");
++let listRoute: typeof import("@/app/api/candidates/route");
++let disableRoute: typeof import("@/app/api/admin/users/[id]/disable/route");
++
++const login = (email: string) => getServerSession.mockResolvedValue({ user: { email } });
++const call = (method: string, url: string, body?: unknown) =>
++  new NextRequest(`http://localhost${url}`, {
++    method,
++    headers: body ? { "content-type": "application/json" } : undefined,
++    body: body ? JSON.stringify(body) : undefined,
++  });
++const idCtx = (id: string) => ({ params: Promise.resolve({ id }) });
++
++beforeAll(async () => {
++  container = await new PostgreSqlContainer("postgres:16-alpine").start();
++  const adminUrl = container.getConnectionUri();
++
++  // 1) schema (as the owner/superuser)
++  execSync("npx prisma db push --skip-generate --accept-data-loss", {
++    cwd: root,
++    env: { ...process.env, DATABASE_URL: adminUrl },
++    stdio: "inherit",
++  });
++
++  // 2) least-privilege role + RLS policies, exactly the files the repo ships
++  admin = new Client({ connectionString: adminUrl });
++  await admin.connect();
++  await admin.query(readFileSync(path.join(root, "prisma/app-role.sql"), "utf8"));
++  await admin.query(readFileSync(path.join(root, "prisma/rls.sql"), "utf8"));
++  await admin.query(`ALTER ROLE app_user PASSWORD 'app_pw'`);
++
++  // 3) seed (superuser bypasses RLS)
++  await admin.query(`
++    INSERT INTO "User"(id, email, role) VALUES
++      ('${A}',   'a@example.com',     'USER'),
++      ('${B}',   'b@example.com',     'USER'),
++      ('${R}',   'r@example.com',     'RECRUITER'),
++      ('${ADM}', 'admin@example.com', 'ADMIN');
++    INSERT INTO "Candidate"(id, "ownerId", "fullName", email, status, "updatedAt") VALUES
++      ('${CA}', '${A}', 'Asha (A)',   'a@example.com', 'NEW', now()),
++      ('${CB}', '${B}', 'Bharat (B)', 'b@example.com', 'NEW', now());
++    INSERT INTO "CandidateRecruiter"("candidateId", "userId") VALUES ('${CB}', '${R}');
++  `);
++
++  // 4) point the app at the restricted role BEFORE importing anything that builds a PrismaClient
++  const u = new URL(adminUrl);
++  u.username = "app_user";
++  u.password = "app_pw";
++  appUrl = u.toString();
++  process.env.DATABASE_URL = appUrl;
++  process.env.FIELD_ENCRYPTION_KEY = Buffer.alloc(32, 9).toString("base64");
++
++  ({ getServerSession } = (await import("next-auth/next")) as unknown as { getServerSession: ReturnType<typeof vi.fn> });
++  idRoute = await import("@/app/api/candidates/[id]/route");
++  listRoute = await import("@/app/api/candidates/route");
++  disableRoute = await import("@/app/api/admin/users/[id]/disable/route");
++});
++
++afterAll(async () => {
++  await admin?.end();
++  await container?.stop();
++});
++
++describe("object-level access through the real API handlers", () => {
++  it("A reads A's own record", async () => {
++    login("a@example.com");
++    const res = await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA));
++    expect(res.status).toBe(200);
++    expect(await res.json()).toMatchObject({ id: CA, fullName: "Asha (A)" });
++  });
++
++  it("A cannot read B's record: generic 403, no data", async () => {
++    login("a@example.com");
++    const res = await idRoute.GET(call("GET", `/api/candidates/${CB}`), idCtx(CB));
++    const text = await res.text();
++    expect(res.status).toBe(403);
++    expect(text).not.toContain("Bharat");
++    expect(text).not.toContain("b@example.com");
++  });
++
++  it("A cannot modify or delete B's record, and B's row is untouched", async () => {
++    login("a@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { fullName: "pwned" }), idCtx(CB))).status).toBe(403);
++    expect((await idRoute.DELETE(call("DELETE", `/api/candidates/${CB}`), idCtx(CB))).status).toBe(403);
++    const { rows } = await admin.query(`SELECT "fullName" FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(rows).toEqual([{ fullName: "Bharat (B)" }]);
++  });
++
++  it("list returns only the caller's own records", async () => {
++    login("a@example.com");
++    const body = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(body.items.map((c: { id: string }) => c.id)).toEqual([CA]);
++  });
++
++  it("create stamps ownership from the session even if the body tries to set it", async () => {
++    login("a@example.com");
++    const spoof = await listRoute.POST(call("POST", "/api/candidates", { fullName: "Spoof", ownerId: B }), { params: Promise.resolve({}) });
++    expect(spoof.status).toBe(400); // unknown key rejected
++
++    const ok = await listRoute.POST(call("POST", "/api/candidates", { fullName: "Second profile" }), { params: Promise.resolve({}) });
++    expect(ok.status).toBe(201);
++    const { id } = await ok.json();
++    const { rows } = await admin.query(`SELECT "ownerId" FROM "Candidate" WHERE id = $1`, [id]);
++    expect(rows[0].ownerId).toBe(A);
++    await admin.query(`DELETE FROM "Candidate" WHERE id = $1`, [id]);
++  });
++});
++
++describe("roles: recruiter and admin", () => {
++  it("recruiter lists only assigned candidates and cannot open others", async () => {
++    login("r@example.com");
++    const list = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(list.items.map((c: { id: string }) => c.id)).toEqual([CB]);
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(403);
++  });
++
++  it("recruiter can set status/notes; notes are stored encrypted, visible to recruiters, hidden from the candidate", async () => {
++    login("r@example.com");
++    const patch = await idRoute.PATCH(
++      call("PATCH", `/api/candidates/${CB}`, { status: "SCREENING", recruiterNotes: "very strong profile" }),
++      idCtx(CB)
++    );
++    expect(patch.status).toBe(200);
++    expect(await patch.json()).toMatchObject({ status: "SCREENING", recruiterNotes: "very strong profile" });
++
++    const { rows } = await admin.query(`SELECT "recruiterNotes" FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(rows[0].recruiterNotes.startsWith("v1:")).toBe(true);
++    expect(rows[0].recruiterNotes).not.toContain("strong");
++
++    login("b@example.com"); // the candidate themself
++    const own = await (await idRoute.GET(call("GET", `/api/candidates/${CB}`), idCtx(CB))).json();
++    expect(own.fullName).toBe("Bharat (B)");
++    expect(own).not.toHaveProperty("recruiterNotes");
++  });
++
++  it("a candidate cannot set their own status (property-level), and a recruiter cannot rename the candidate", async () => {
++    login("b@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { status: "OFFER" }), idCtx(CB))).status).toBe(403);
++    login("r@example.com");
++    expect((await idRoute.PATCH(call("PATCH", `/api/candidates/${CB}`, { fullName: "x" }), idCtx(CB))).status).toBe(403);
++  });
++
++  it("admin sees everything", async () => {
++    login("admin@example.com");
++    const body = await (await listRoute.GET(call("GET", "/api/candidates"), { params: Promise.resolve({}) })).json();
++    expect(body.items.map((c: { id: string }) => c.id).sort()).toEqual([CA, CB].sort());
++  });
++
++  it("only admins reach the admin route", async () => {
++    login("a@example.com");
++    expect((await disableRoute.POST(call("POST", `/api/admin/users/${B}/disable`), idCtx(B))).status).toBe(403);
++    const { rows } = await admin.query(`SELECT disabled FROM "User" WHERE id = $1`, [B]);
++    expect(rows[0].disabled).toBe(false);
++  });
++});
++
++describe("Postgres row-level security, independent of application code", () => {
++  it("fails closed: with no actor set, the app role sees zero rows", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    const { rows } = await app.query(`SELECT count(*)::int AS n FROM "Candidate"`);
++    expect(rows[0].n).toBe(0);
++    await app.end();
++  });
++
++  it("raw SQL as user A (bypassing every scope helper) still cannot see or change B's row", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    await app.query("BEGIN");
++    await app.query(`SELECT set_config('app.user_id', $1, true), set_config('app.role', 'USER', true)`, [A]);
++
++    const visible = await app.query(`SELECT id FROM "Candidate"`); // no WHERE at all
++    expect(visible.rows.map((r) => r.id)).toEqual([CA]);
++
++    const update = await app.query(`UPDATE "Candidate" SET "fullName" = 'pwned' WHERE id = $1`, [CB]);
++    expect(update.rowCount).toBe(0);
++    const del = await app.query(`DELETE FROM "Candidate" WHERE id = $1`, [CB]);
++    expect(del.rowCount).toBe(0);
++
++    await expect(
++      app.query(`INSERT INTO "Candidate"(id, "ownerId", "fullName", email, "updatedAt") VALUES (gen_random_uuid(), $1, 'x', 'x@example.com', now())`, [B])
++    ).rejects.toThrow(/row-level security/i);
++    await app.query("ROLLBACK");
++    await app.end();
++  });
++
++  it("the audit trail is append-only for the app role", async () => {
++    const app = new Client({ connectionString: appUrl });
++    await app.connect();
++    await app.query(`INSERT INTO "AuditLog"(id, event, "requestId") VALUES (gen_random_uuid(), 'test', 'req-1')`);
++    await expect(app.query(`UPDATE "AuditLog" SET event = 'tampered'`)).rejects.toThrow(/permission denied/i);
++    await expect(app.query(`DELETE FROM "AuditLog"`)).rejects.toThrow(/permission denied/i);
++    await app.end();
++  });
++});
++
++describe("denied attempts are audited; disabled accounts are locked out", () => {
++  it("A's earlier cross-user attempts were written to AuditLog", async () => {
++    const { rows } = await admin.query(
++      `SELECT count(*)::int AS n FROM "AuditLog" WHERE event = 'authz_denied' AND "actorId" = $1`,
++      [A]
++    );
++    expect(rows[0].n).toBeGreaterThan(0);
++  });
++
++  it("a disabled user gets 401 on their very next request", async () => {
++    login("a@example.com");
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(200);
++    await admin.query(`UPDATE "User" SET disabled = true WHERE id = $1`, [A]);
++    expect((await idRoute.GET(call("GET", `/api/candidates/${CA}`), idCtx(CA))).status).toBe(401);
++  });
++});
+diff --git a/tests/stubs/server-only.ts b/tests/stubs/server-only.ts
+new file mode 100644
+index 0000000..7ec9402
+--- /dev/null
++++ b/tests/stubs/server-only.ts
+@@ -0,0 +1,3 @@
++// Vitest stand-in for the `server-only` package, which throws when imported outside
++// a React Server Components build.
++export {};
+diff --git a/vitest.config.ts b/vitest.config.ts
+new file mode 100644
+index 0000000..d0633e5
+--- /dev/null
++++ b/vitest.config.ts
+@@ -0,0 +1,17 @@
++import { defineConfig } from "vitest/config";
++import path from "node:path";
++
++// Unit tests (fast, no Docker). Integration tests: see vitest.integration.config.ts.
++export default defineConfig({
++  resolve: {
++    alias: {
++      "@": path.resolve(__dirname, "."),
++      "server-only": path.resolve(__dirname, "tests/stubs/server-only.ts"),
++    },
++  },
++  test: {
++    environment: "node",
++    include: ["**/*.test.ts"],
++    exclude: ["node_modules", ".next", "tests/integration/**"],
++  },
++});
+diff --git a/vitest.integration.config.ts b/vitest.integration.config.ts
+new file mode 100644
+index 0000000..000a91a
+--- /dev/null
++++ b/vitest.integration.config.ts
+@@ -0,0 +1,19 @@
++import { defineConfig } from "vitest/config";
++import path from "node:path";
++
++// Integration tests: real Postgres via Testcontainers (needs Docker).
++export default defineConfig({
++  resolve: {
++    alias: {
++      "@": path.resolve(__dirname, "."),
++      "server-only": path.resolve(__dirname, "tests/stubs/server-only.ts"),
++    },
++  },
++  test: {
++    environment: "node",
++    include: ["tests/integration/**/*.int.test.ts"],
++    testTimeout: 180_000,
++    hookTimeout: 180_000,
++    fileParallelism: false,
++  },
++});

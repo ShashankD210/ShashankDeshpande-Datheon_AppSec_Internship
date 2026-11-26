@@ -1,0 +1,11 @@
+{
+  "extends": "/tmp/vh/work/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true, "incremental": false, "skipLibCheck": true,
+    "typeRoots": ["/opt/npm-tools/node_modules/@types"], "types": ["node"],
+    "paths": { "@/*": ["/tmp/vh/work/*"] },
+    "plugins": []
+  },
+  "include": ["/tmp/vh/work/**/*.ts", "/tmp/vh/typecheck/decl.d.ts"],
+  "exclude": ["/tmp/vh/work/node_modules", "/tmp/vh/work/vitest.config.ts", "/tmp/vh/work/vitest.integration.config.ts"]
+}

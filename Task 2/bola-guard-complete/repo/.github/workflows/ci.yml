@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Commit package-lock.json after your first `npm install`, then switch this to `npm ci`.
+      - run: npm install --no-audit --no-fund
+
+      - run: npx prisma generate
+
+      # Fails the build on unscoped queries to owned models, direct prisma imports in app/,
+      # and API routes without a sibling route.test.ts.
+      - name: Authorization lint
+        run: npm run lint:authz
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+  integration:
+    runs-on: ubuntu-latest # Docker is available on GitHub-hosted Ubuntu runners
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm install --no-audit --no-fund
+
+      - run: npx prisma generate
+        env:
+          DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
+
+      - name: Integration tests (real Postgres, RLS, two-user access)
+        run: npm run test:integration
+
+  rls:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm install --no-audit --no-fund
+
+      - name: Create schema from prisma/schema.prisma
+        run: npx prisma db push --skip-generate
+
+      # Applies prisma/app-role.sql + prisma/rls.sql and checks, as the restricted role, that
+      # user A cannot read/modify/delete user B's rows even with raw SQL. Needs only psql.
+      - name: Verify row-level security against real Postgres
+        run: bash scripts/verify-rls.sh

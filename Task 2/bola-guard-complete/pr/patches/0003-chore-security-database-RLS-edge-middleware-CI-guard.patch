@@ -1,0 +1,1267 @@
+From 1527930c4255d083ce67f1e2e15ce0ad8aeb086d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 16:53:37 +0530
+Subject: [PATCH 3/3] chore(security): database RLS, edge middleware, CI
+ guards, docs
+
+- Postgres row-level security + least-privilege app role; scripts/verify-rls.sh checks it with psql only.
+- Edge 401 gate and security headers (middleware is not authorization).
+- CI: unit, integration and RLS jobs; authz lint (no unscoped queries, no prisma in app/,
+  every route has a test); CodeQL, gitleaks, Dependabot, CODEOWNERS, PR template.
+- Docs: hardening checklist, repo settings, data protection, verification status; retention job.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ni4dTp1Q4sT1vxweB9BESh
+---
+ .githooks/pre-commit               |  13 +++
+ .github/CODEOWNERS                 |  14 ++++
+ .github/dependabot.yml             |  17 ++++
+ .github/pull_request_template.md   |  15 ++++
+ .github/workflows/ci.yml           |  90 ++++++++++++++++++++
+ .github/workflows/codeql.yml       |  23 +++++
+ .github/workflows/gitleaks.yml     |  22 +++++
+ .gitignore                         |  25 ++++++
+ LICENSE                            |  21 +++++
+ README.md                          | 129 +++++++++++++++++++++++++++++
+ SECURITY.md                        |  34 ++++++++
+ docs/BOLA-hardening-checklist.md   |  63 ++++++++++++++
+ docs/DATA-PROTECTION.md            |  31 +++++++
+ docs/REPO-SETTINGS.md              |  41 +++++++++
+ docs/VERIFICATION.md               |  44 ++++++++++
+ middleware.ts                      |  44 ++++++++++
+ next.config.mjs                    |   7 ++
+ prisma/app-role.sql                |  27 ++++++
+ prisma/rls.sql                     |  82 ++++++++++++++++++
+ scripts/check-route-tests.mjs      |  49 +++++++++++
+ scripts/check-unscoped-queries.mjs |  92 ++++++++++++++++++++
+ scripts/purge-stale-candidates.mjs |  43 ++++++++++
+ scripts/verify-rls.sh              | 108 ++++++++++++++++++++++++
+ tsconfig.json                      |  21 +++++
+ 24 files changed, 1055 insertions(+)
+ create mode 100755 .githooks/pre-commit
+ create mode 100644 .github/CODEOWNERS
+ create mode 100644 .github/dependabot.yml
+ create mode 100644 .github/pull_request_template.md
+ create mode 100644 .github/workflows/ci.yml
+ create mode 100644 .github/workflows/codeql.yml
+ create mode 100644 .github/workflows/gitleaks.yml
+ create mode 100644 .gitignore
+ create mode 100644 LICENSE
+ create mode 100644 README.md
+ create mode 100644 SECURITY.md
+ create mode 100644 docs/BOLA-hardening-checklist.md
+ create mode 100644 docs/DATA-PROTECTION.md
+ create mode 100644 docs/REPO-SETTINGS.md
+ create mode 100644 docs/VERIFICATION.md
+ create mode 100644 middleware.ts
+ create mode 100644 next.config.mjs
+ create mode 100644 prisma/app-role.sql
+ create mode 100644 prisma/rls.sql
+ create mode 100755 scripts/check-route-tests.mjs
+ create mode 100755 scripts/check-unscoped-queries.mjs
+ create mode 100755 scripts/purge-stale-candidates.mjs
+ create mode 100755 scripts/verify-rls.sh
+ create mode 100644 tsconfig.json
+
+diff --git a/.githooks/pre-commit b/.githooks/pre-commit
+new file mode 100755
+index 0000000..e680319
+--- /dev/null
++++ b/.githooks/pre-commit
+@@ -0,0 +1,13 @@
++#!/usr/bin/env sh
++# Enabled automatically by `npm install` (the "prepare" script sets core.hooksPath).
++set -e
++
++echo "pre-commit: authorization lint"
++npm run --silent lint:authz
++
++if command -v gitleaks >/dev/null 2>&1; then
++  echo "pre-commit: gitleaks secret scan (staged changes)"
++  gitleaks protect --staged --redact
++else
++  echo "pre-commit: gitleaks not installed, skipping secret scan (https://github.com/gitleaks/gitleaks)"
++fi
+diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS
+new file mode 100644
+index 0000000..b42b784
+--- /dev/null
++++ b/.github/CODEOWNERS
+@@ -0,0 +1,14 @@
++# Security-sensitive paths require review from the owner below.
++# Replace @your-username with your GitHub user or team (for example @your-org/security),
++# and enable "Require review from Code Owners" in branch protection (see docs/REPO-SETTINGS.md).
++
++/lib/authz.ts            @your-username
++/lib/scope.ts            @your-username
++/lib/policy.ts           @your-username
++/lib/dal/                @your-username
++/lib/db-actor.ts         @your-username
++/lib/crypto.ts           @your-username
++/middleware.ts           @your-username
++/prisma/                 @your-username
++/.github/                @your-username
++/scripts/                @your-username
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..29be80d
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,17 @@
++version: 2
++updates:
++  - package-ecosystem: npm
++    directory: /
++    schedule:
++      interval: weekly
++    open-pull-requests-limit: 10
++    groups:
++      prisma:
++        patterns: ["prisma", "@prisma/*"]
++      testing:
++        patterns: ["vitest", "@testcontainers/*", "pg", "@types/pg"]
++
++  - package-ecosystem: github-actions
++    directory: /
++    schedule:
++      interval: weekly
+diff --git a/.github/pull_request_template.md b/.github/pull_request_template.md
+new file mode 100644
+index 0000000..002d338
+--- /dev/null
++++ b/.github/pull_request_template.md
+@@ -0,0 +1,15 @@
++## What changed
++
++<!-- One or two sentences. -->
++
++## Authorization checklist (required for any route, DAL or schema change)
++
++- [ ] Identity comes from the session only; nothing identity-related is read from the request
++- [ ] Data access goes through `lib/dal/*` (no `@/lib/prisma` import in `app/`)
++- [ ] Every query on an owned model uses a `scope<Model>()` helper; writes use `updateMany` / `deleteMany`
++- [ ] Not-found and not-yours return the same response
++- [ ] Responses use an explicit `select` / DTO; no internal fields, keys or ciphertext
++- [ ] Input schemas are `.strict()`; field-level permissions are updated in `lib/policy.ts`
++- [ ] New or changed route has a sibling `route.test.ts` (401 / other user's id -> 403 / bad id -> 400)
++- [ ] New owned model: added to `OWNED_MODELS`, has an RLS policy in `prisma/rls.sql`, and a case in the integration test
++- [ ] No secrets, tokens or personal data in code, fixtures or logs
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..e90b260
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,90 @@
++name: CI
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    env:
++      DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      # Commit package-lock.json after your first `npm install`, then switch this to `npm ci`.
++      - run: npm install --no-audit --no-fund
++
++      - run: npx prisma generate
++
++      # Fails the build on unscoped queries to owned models, direct prisma imports in app/,
++      # and API routes without a sibling route.test.ts.
++      - name: Authorization lint
++        run: npm run lint:authz
++
++      - name: Typecheck
++        run: npm run typecheck
++
++      - name: Unit tests
++        run: npm test
++
++  integration:
++    runs-on: ubuntu-latest # Docker is available on GitHub-hosted Ubuntu runners
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      - run: npm install --no-audit --no-fund
++
++      - run: npx prisma generate
++        env:
++          DATABASE_URL: postgresql://user:pass@localhost:5432/placeholder
++
++      - name: Integration tests (real Postgres, RLS, two-user access)
++        run: npm run test:integration
++
++  rls:
++    runs-on: ubuntu-latest
++    services:
++      postgres:
++        image: postgres:16-alpine
++        env:
++          POSTGRES_PASSWORD: postgres
++        ports: ["5432:5432"]
++        options: >-
++          --health-cmd "pg_isready -U postgres"
++          --health-interval 5s
++          --health-timeout 5s
++          --health-retries 10
++    env:
++      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          cache: npm
++
++      - run: npm install --no-audit --no-fund
++
++      - name: Create schema from prisma/schema.prisma
++        run: npx prisma db push --skip-generate
++
++      # Applies prisma/app-role.sql + prisma/rls.sql and checks, as the restricted role, that
++      # user A cannot read/modify/delete user B's rows even with raw SQL. Needs only psql.
++      - name: Verify row-level security against real Postgres
++        run: bash scripts/verify-rls.sh
+diff --git a/.github/workflows/codeql.yml b/.github/workflows/codeql.yml
+new file mode 100644
+index 0000000..cd23363
+--- /dev/null
++++ b/.github/workflows/codeql.yml
+@@ -0,0 +1,23 @@
++name: CodeQL
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++  schedule:
++    - cron: "0 3 * * 1" # weekly
++
++permissions:
++  contents: read
++  security-events: write
++
++jobs:
++  analyze:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: github/codeql-action/init@v3
++        with:
++          languages: javascript-typescript
++          queries: security-extended
++      - uses: github/codeql-action/analyze@v3
+diff --git a/.github/workflows/gitleaks.yml b/.github/workflows/gitleaks.yml
+new file mode 100644
+index 0000000..505172f
+--- /dev/null
++++ b/.github/workflows/gitleaks.yml
+@@ -0,0 +1,22 @@
++name: Secret scan
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  gitleaks:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0 # scan full history, not just the tip
++      - uses: gitleaks/gitleaks-action@v2
++        env:
++          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          # Organization-owned repos need a free license key: GITLEAKS_LICENSE secret.
++          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..a781b0e
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,25 @@
++# dependencies
++node_modules/
++
++# next.js
++.next/
++out/
++next-env.d.ts
++
++# env files (never commit real secrets)
++.env
++.env.*
++!.env.example
++
++# logs and OS junk
++*.log
++npm-debug.log*
++.DS_Store
++
++# tooling
++coverage/
++*.tsbuildinfo
++.vercel/
++
++# tsc incremental cache
++*.tsbuildinfo
+diff --git a/LICENSE b/LICENSE
+new file mode 100644
+index 0000000..a039926
+--- /dev/null
++++ b/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Your Name
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..c3e26d0
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,129 @@
++# bola-guard-nextjs
++
++A reference implementation for fixing **Broken Object Level Authorization (BOLA / IDOR)** in a
++Next.js (App Router) + Node.js API backed by Prisma and Postgres.
++
++The vulnerable pattern it replaces:
++
++```ts
++// Any caller, any id, full row, raw errors
++const candidate = await prisma.candidate.findUnique({ where: { id: params.id } });
++return Response.json(candidate);
++```
++
++See it fail and see the fix side by side: `examples/vulnerable/exploit.test.ts`.
++
++## How a request is protected (five layers)
++
++| Layer | Question it answers | Where |
++|---|---|---|
++| **Session** | Who is calling? Identity comes only from the verified session; disabled users are locked out next request | `lib/authz.ts` (`withAuth`, `resolveActor`) |
++| **Function level** | May this role perform this action at all? | `lib/policy.ts` (`can`), `withAuth(handler, { roles })` |
++| **Object level** | May this actor touch *this record*? Ownership is part of the query | `lib/scope.ts`, `lib/dal/*` |
++| **Property level** | Which fields may this role read or write? Strict schemas, per-role selects, encrypted notes | `lib/policy.ts`, `lib/dal/candidates.ts`, `lib/crypto.ts` |
++| **Database** | Would Postgres allow it even if the app were wrong? Row-level security, least-privilege role | `prisma/rls.sql`, `prisma/app-role.sql`, `lib/db-actor.ts` |
++
++Responses never reveal whether a record exists: not-found and not-yours are the same generic `403`;
++unauthenticated callers get `401`; repeated denials get `429`. Error bodies are fixed strings plus a
++request id. Details go to redacted server logs and an append-only `AuditLog` table.
++
++Extra hardening: same-origin check for writes (`lib/csrf.ts`), CSP/HSTS headers (`middleware.ts`),
++PII-redacting logs (`lib/log.ts`), optional Slack alerts (`lib/alert.ts`), and a denial throttle that can
++use Upstash Redis for multi-instance deployments (`lib/denial-rate-limit.ts`).
++
++## Layout
++
++```
++app/api/candidates/route.ts                  list (scoped, paginated) + create (owner from session)
++app/api/candidates/[id]/route.ts             GET / PATCH / DELETE through the DAL
++app/api/candidates/[id]/resume/route.ts      nested resource: authorize parent, 60s signed URL
++app/api/admin/users/[id]/disable/route.ts    function-level example (ADMIN only)
++app/api/**/route.test.ts                     per-route tests (every protected route needs one)
++lib/authz.ts       withAuth, resolveActor, deny, parseId
++lib/policy.ts      roles, actions, field-level write rules, patch schema
++lib/scope.ts       scopeCandidates(): the object-level WHERE
++lib/dal/           the only code allowed to touch Prisma for owned data (server-only)
++lib/db-actor.ts    transaction wrapper that sets app.user_id / app.role for RLS
++lib/csrf.ts  lib/crypto.ts  lib/log.ts  lib/audit.ts  lib/alert.ts  lib/denial-rate-limit.ts
++middleware.ts                                edge 401 gate + security headers (defense in depth only)
++prisma/schema.prisma  rls.sql  app-role.sql  models, RLS policies, least-privilege role
++tests/integration/                           real Postgres via Testcontainers (needs Docker)
++examples/vulnerable/                         intentionally vulnerable handler + exploit-vs-fix test
++scripts/check-unscoped-queries.mjs           CI lint: unscoped owned-model queries, prisma in app/
++scripts/check-route-tests.mjs                CI lint: every route has a test file
++scripts/verify-rls.sh                        psql-only proof that Postgres itself blocks cross-user access
++scripts/purge-stale-candidates.mjs           retention job
++docs/                                        checklist, repo settings, data protection
++.github/                                     CI, CodeQL, gitleaks, Dependabot, CODEOWNERS, PR template
++```
++
++> **Status:** see [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for exactly what has been verified (77 unit tests, 21 real-Postgres RLS checks, mutation-tested) and what you still need to run yourself.
++
++## Quick start
++
++```bash
++cp .env.example .env            # fill in values (generate secrets with: openssl rand -base64 32)
++npm install
++npx prisma migrate dev --name init
++psql "$ADMIN_DATABASE_URL" -f prisma/app-role.sql -f prisma/rls.sql   # as the DB owner
++# then point DATABASE_URL at app_user (change its password first)
++npm run dev
++```
++
++Checks:
++
++```bash
++npm test                  # unit tests: routes, DAL scoping, CSRF, crypto, throttle, exploit demo
++npm run test:integration  # real Postgres + RLS + two-user access (Docker required)
++npm run verify:rls        # RLS policies against any scratch Postgres, psql only (no Docker, no Node test runner)
++npm run typecheck
++npm run lint:authz        # unscoped queries, prisma imports in app/, routes without tests
++```
++
++## Adding a new protected resource
++
++1. Add the model with an `ownerId` (indexed) and an RLS policy in `prisma/rls.sql`.
++2. Add `scope<Model>()` to `lib/scope.ts` and list the model in `OWNED_MODELS` (`scripts/check-unscoped-queries.mjs`).
++3. Add a DAL module in `lib/dal/` with role checks, scoped queries and an explicit `select`.
++4. Add actions/fields to `lib/policy.ts`.
++5. Build routes with `withAuth`, `parseId`, strict zod schemas and `deny(requestId, { actor, ... })`.
++6. Copy a `route.test.ts`, add a case to `tests/integration/bola.int.test.ts`. CI fails without them.
++
++## Production notes
++
++- Connect the app as `app_user` (no superuser, no `BYPASSRLS`), never as the owner. Run migrations with the owner role.
++- Set `FIELD_ENCRYPTION_KEY`, keep keys in a secrets manager, and read `docs/DATA-PROTECTION.md`.
++- Set `UPSTASH_REDIS_REST_*` if you run more than one instance; the in-memory throttle is per process.
++- Keep Next.js patched (CVE-2025-29927). Middleware here is only a first gate.
++- Replace `@your-username` in `.github/CODEOWNERS`, then follow `docs/REPO-SETTINGS.md`.
++
++## Known limitations
++
++- Example code: adapt roles, scopes and the auth provider to your data model, and review before production use.
++- The denial limiter fails open if its shared store is down (denials are still enforced and audited).
++- RLS lets an assigned recruiter UPDATE a candidate row; the application limits *which columns* (`lib/policy.ts`).
++  Add column-level privileges or a trigger if you need the database to enforce that too.
++- Resume files are not deleted by the retention job; use a bucket lifecycle rule.
++
++## Publish to GitHub
++
++```bash
++cd bola-guard-nextjs
++git init -b main
++git add .
++git commit -m "Add BOLA/IDOR remediation reference implementation"
++
++# with the GitHub CLI
++gh repo create bola-guard-nextjs --public --source=. --remote=origin --push
++
++# or create an empty repo on github.com first, then:
++git remote add origin https://github.com/<your-username>/bola-guard-nextjs.git
++git push -u origin main
++```
++
++Update the copyright holder in `LICENSE` before publishing. After your first `npm install`, commit
++`package-lock.json` and switch the CI steps to `npm ci`.
++
++## License
++
++MIT
+diff --git a/SECURITY.md b/SECURITY.md
+new file mode 100644
+index 0000000..22b60cd
+--- /dev/null
++++ b/SECURITY.md
+@@ -0,0 +1,34 @@
++# Security Policy
++
++## Reporting a vulnerability
++
++Please do not open a public issue for security problems. Use GitHub's
++**Security -> Report a vulnerability** (private advisory) on this repository, or
++email the maintainer listed in the repository profile. Include reproduction
++steps and the affected route. You can expect an acknowledgement within a few
++business days.
++
++## Scope and intent
++
++This repository is a defensive reference implementation for fixing Broken
++Object Level Authorization (BOLA/IDOR). It is example code: review it against
++your own threat model, data model and compliance requirements before using it
++in production.
++
++## Known limitations
++
++- `middleware.ts` is a defense-in-depth gate only. It cannot check object
++  ownership; authorization is enforced per route by `withAuth`, the data-access
++  layer (`lib/dal`) and, underneath, Postgres row-level security.
++- Row-level security only protects you if the app connects as a role that is
++  subject to it (`app_user` in `prisma/app-role.sql`: not a superuser, no
++  `BYPASSRLS`). Migrations and the retention job use a separate privileged role.
++- RLS lets an assigned recruiter UPDATE a candidate row; which *columns* they may
++  change is enforced in the application (`lib/policy.ts`), not by the database.
++- The denial throttle is in-memory unless Upstash Redis is configured, and it fails
++  open if its store is unreachable (denials are still enforced and audited).
++- Resume files live in object storage; deleting a candidate row does not delete
++  the file. Use a bucket lifecycle rule.
++- The test suites were developed without access to the npm registry; run
++  `npm test`, `npm run typecheck` and `npm run test:integration` in your own
++  environment before relying on them.
+diff --git a/docs/BOLA-hardening-checklist.md b/docs/BOLA-hardening-checklist.md
+new file mode 100644
+index 0000000..f641611
+--- /dev/null
++++ b/docs/BOLA-hardening-checklist.md
+@@ -0,0 +1,63 @@
++# BOLA / IDOR Hardening Checklist (Next.js + Node.js)
++
++## Where each control lives
++
++| File | Purpose |
++|---|---|
++| `lib/authz.ts` | `withAuth` (session -> actor, 401, CSRF, role gate, throttle, safe errors), `deny`, `parseId` |
++| `lib/scope.ts` | `scopeCandidates()`: the object-level WHERE (id AND owner / assignment) |
++| `lib/policy.ts` | role -> action matrix, per-role writable fields, strict patch schema |
++| `lib/dal/*` | the only code allowed to query owned data; role check + scope + RLS context + field allow-list |
++| `lib/db-actor.ts`, `prisma/rls.sql`, `prisma/app-role.sql` | database-level enforcement (row-level security, least-privilege role) |
++| `lib/csrf.ts`, `middleware.ts` | same-origin check for writes; edge 401 gate and security headers (not authorization) |
++| `lib/audit.ts`, `lib/log.ts`, `lib/alert.ts`, `lib/denial-rate-limit.ts` | append-only audit trail, redacted logs, alerts, enumeration throttle |
++| `lib/crypto.ts` | AES-256-GCM field encryption for recruiter notes |
++| `scripts/check-unscoped-queries.mjs`, `scripts/check-route-tests.mjs` | CI guards against regressions |
++| `app/api/**/route.test.ts`, `lib/**/*.test.ts`, `tests/integration/` | unit tests and real-Postgres integration tests |
++
++## Code rules (apply to every endpoint)
++
++1. **Identity from the session only.** Never read user id/email from query, body, headers, or path.
++2. **Authorize in the query.** `findFirst({ where: scope(actor, { id }) })`, not fetch-then-compare.
++3. **Writes use `updateMany` / `deleteMany` with the scope**, and treat `count === 0` as denied.
++4. **Authorize the parent, derive the child.** Notes, documents, resumes, comments, exports.
++5. **One response for "missing" and "not yours"** (403). No 404-vs-403 oracle.
++6. **Allow-list fields** with `select` / DTOs. Never `return row`.
++7. **`.strict()` zod schemas** on input to block mass-assignment (`ownerId`, `role`, `isAdmin`).
++8. **Cap list sizes** and paginate; filters narrow the scope, never replace it.
++9. **Never expose internal keys** (storage keys, tenant ids) in responses.
++10. **Generic errors out, detailed errors to logs** with a request id.
++
++## Other places BOLA hides (audit these)
++
++- **Server Actions** and **Route Handlers** that call the same DB code: guard them identically.
++- **Server Components** that fetch by `params.id` and render: the page needs the same scoped query.
++- **GraphQL / tRPC resolvers**: authorize per resolver and per nested field, not just at the root query.
++- **Bulk endpoints** (`POST /export { ids: [...] }`): scope the whole id array, and fail if any id is out of scope.
++- **Search/autocomplete** endpoints returning other users' names or emails.
++- **Webhooks and background jobs** acting on ids from a queue: re-check ownership in the worker.
++- **File storage**: private buckets only, short-lived signed URLs, unguessable keys.
++- **Caching**: `Cache-Control: private, no-store` on user data; never cache per-user responses on a shared CDN key.
++- **Method gaps**: a guarded GET with an unguarded PUT/DELETE/OPTIONS on the same path.
++- **Old API versions** (`/api/v1/...`) that still run the vulnerable handler.
++
++## Recommended hardening, in priority order (items 1-8 are implemented in this repo)
++
++1. **Postgres RLS** (`prisma/rls.sql`, `lib/db-actor.ts`): the database becomes the last line of defense.
++2. **Upgrade Next.js** to a version patched for CVE-2025-29927 and don't rely on middleware for authorization.
++3. **Centralize**: one `scope*()` helper per model; ban raw `prisma.<model>.findUnique({ where: { id } })` on owned tables.
++4. **CI lint rule** to catch regressions, e.g. fail the build on:
++   `grep -rnE "prisma\.(candidate|document|note)\.(findUnique|update|delete)\(" app/ --include=*.ts`
++   (use ESLint `no-restricted-syntax` for a sturdier version).
++5. **Two-user integration tests for every route** (seed user A + B, assert B gets 403 on A's id). Generate them from your route list so new routes can't ship without one.
++6. **Audit logging** of denials plus alerts on `bola_enumeration_suspected`.
++7. **Rate limit** per actor and per IP (Redis/Upstash), stricter on auth and lookup endpoints.
++8. **Short session lifetimes + revocation**: re-checking `disabled` on each request (done in `resolveActor`) means a fired recruiter loses access immediately.
++9. **Switch to UUIDv4/cuid IDs** if you have sequential integers. This slows enumeration but is not a fix by itself.
++10. **Automated testing in CI**: run OWASP ZAP or Schemathesis against staging with two user tokens; Autorize (Burp) for manual testing.
++
++## Rollout notes
++
++- Roll out the scoped-query change behind the existing response shape first, then remove the old endpoints.
++- Expect some legit clients to start getting 403s (they were relying on leaked access). Check the `authz_denied` logs for the first week.
++- Rotate any exposed signed URLs or storage keys that were previously returned in API responses.
+diff --git a/docs/DATA-PROTECTION.md b/docs/DATA-PROTECTION.md
+new file mode 100644
+index 0000000..5d3888b
+--- /dev/null
++++ b/docs/DATA-PROTECTION.md
+@@ -0,0 +1,31 @@
++# Handling candidate data as personal data
++
++Resumes, names, emails and phone numbers are personal data. This repository gives you technical
++controls; it does not make you compliant on its own. Have the legal obligations that apply to you
++reviewed by a qualified adviser. If you process data about people in India, that includes India's
++Digital Personal Data Protection Act, 2023 and its rules, which are being phased in, so check
++current requirements.
++
++## Technical controls included
++
++| Concern | Control | Where |
++|---|---|---|
++| Only the right people read the data | Query scoping, RLS, role and field-level policy | `lib/scope.ts`, `prisma/rls.sql`, `lib/policy.ts` |
++| Sensitive free text exposed by a DB dump or backup | AES-256-GCM field encryption for `recruiterNotes` (key in `FIELD_ENCRYPTION_KEY`) | `lib/crypto.ts` |
++| Resume files | Private bucket, 60-second signed URLs, storage key never sent to clients | `lib/storage.ts`, resume route |
++| PII ending up in logs | Key-based and email-pattern redaction in every structured log line | `lib/log.ts` |
++| Evidence of misuse | Append-only audit trail of denied access, with alerting hook | `lib/audit.ts`, `lib/alert.ts` |
++| Data kept longer than needed | Retention job for stale rejected candidates | `scripts/purge-stale-candidates.mjs` |
++| Erasure on request | `DELETE /api/candidates/[id]` by the owner (or an admin) | `app/api/candidates/[id]/route.ts` |
++
++## What you still need to decide or do
++
++- **Encryption at rest** for the database volume, backups and the bucket (managed Postgres and S3 offer it; turn it on).
++- **Key management:** store `FIELD_ENCRYPTION_KEY` in a secrets manager, rotate it, and plan re-encryption (the `v1:` prefix lets you add a `v2`).
++- **Encrypt more fields** (phone, email) if your risk assessment calls for it. Note that encrypted columns can't be searched or indexed directly.
++- **Retention period:** set `RETENTION_DAYS` with legal/HR input, schedule the job, and add a bucket lifecycle rule so resume files expire with the record.
++- **Erasure completeness:** deletion must also cover backups, analytics, caches and processors on whatever schedule your policy states.
++- **Notice and consent:** privacy notice, lawful basis or consent capture, and a way for people to access and correct their data.
++- **Breach response:** who is told, by when, and how. The audit log and alerts help you detect; they are not a process.
++- **Processor agreements** with your cloud, email and analytics vendors.
++- **Access reviews:** periodically review who has the RECRUITER and ADMIN roles and which recruiters are assigned to which candidates.
+diff --git a/docs/REPO-SETTINGS.md b/docs/REPO-SETTINGS.md
+new file mode 100644
+index 0000000..1466f9a
+--- /dev/null
++++ b/docs/REPO-SETTINGS.md
+@@ -0,0 +1,41 @@
++# Repository settings to turn on after you push
++
++Files in the repo (`.github/workflows`, `dependabot.yml`, `CODEOWNERS`) do half the job. These
++switches live in GitHub's settings and cannot be committed.
++
++## 1. Code security features (Settings -> Code security)
++
++Enable: Dependency graph, Dependabot alerts, Dependabot security updates, Secret scanning, and
++**Push protection** (blocks a push that contains a detected secret). CodeQL runs from
++`.github/workflows/codeql.yml`; no extra setup is needed on public repositories.
++
++## 2. Branch protection for `main`
++
++Require the CI checks, a pull request, and code-owner review. With the GitHub CLI:
++
++```bash
++OWNER=<your-username>; REPO=bola-guard-nextjs
++gh api -X PUT "repos/$OWNER/$REPO/branches/main/protection" --input - <<'JSON'
++{
++  "required_status_checks": { "strict": true, "contexts": ["test", "integration", "rls", "analyze", "gitleaks"] },
++  "enforce_admins": true,
++  "required_pull_request_reviews": { "required_approving_review_count": 1, "require_code_owner_reviews": true },
++  "restrictions": null
++}
++JSON
++```
++
++Run it after the workflows have executed at least once, so the check names exist. Branch protection
++on private repositories requires a paid GitHub plan; public repositories can use it for free.
++If you work alone, set `required_approving_review_count` to 0 (GitHub does not let you approve your own PR).
++
++## 3. CODEOWNERS
++
++Replace `@your-username` in `.github/CODEOWNERS` with your handle or a team. Without a valid
++owner the rule does nothing.
++
++## 4. Local pre-commit hook
++
++`npm install` points git at `.githooks/`. It runs the authorization lint and, if installed,
++[gitleaks](https://github.com/gitleaks/gitleaks) on staged changes. A hook is a convenience, not a
++control: the CI jobs are what actually gate merges.
+diff --git a/docs/VERIFICATION.md b/docs/VERIFICATION.md
+new file mode 100644
+index 0000000..a6b999c
+--- /dev/null
++++ b/docs/VERIFICATION.md
+@@ -0,0 +1,44 @@
++# What has been verified, and what has not
++
++This repository was authored in an environment with **no access to the npm registry** (no `npm install`),
++so the standard toolchain (Vitest, Next.js, Prisma, Docker/Testcontainers) could not be run there. Instead
++the code was checked in the ways that were available. Read this before trusting any "green" claim.
++
++## Verified
++
++| Check | How | Result |
++|---|---|---|
++| Authorization lints | `node scripts/check-unscoped-queries.mjs`, `node scripts/check-route-tests.mjs` (plus negative cases that must fail) | pass |
++| Types | TypeScript 6.0.3 `tsc` over every `.ts` file, with typed stand-ins for Next, next-auth, Prisma, vitest | 0 errors |
++| Unit tests (77) | The real test files run against the **real** route, guard, policy, scope, DAL, CSRF, crypto, log, throttle and middleware code, with real `zod`, under a small Vitest-compatible shim | 77 passed |
++| Do the tests have teeth? | 21 deliberate vulnerabilities reintroduced one at a time (drop the owner filter, drop the 401, loosen the schema, leak errors, disable CSRF, ...) | 21/21 caught |
++| Database enforcement | `scripts/verify-rls.sh` against a real PostgreSQL 16: 21 checks as the restricted `app_user` role (cross-user read/update/delete/insert blocked, fail-closed with no actor, recruiter assignment, admin, append-only audit table) | 21/21 pass |
++| Do the SQL checks have teeth? | Policies broken one at a time (select/insert/delete open, RLS disabled, SQL syntax error) | all caught |
++| Config files | YAML (workflows, dependabot), JSON (`package.json`), shell and Node syntax | valid |
++
++One RLS mutation, "UPDATE WITH CHECK open", is not caught, and that is expected: PostgreSQL also checks the
++new row against the SELECT policy, which independently blocks handing a row to someone who cannot see it. The
++UPDATE `WITH CHECK` stays as an explicit second layer.
++
++## Not verified (run these yourself)
++
++| Not run | Why it matters |
++|---|---|
++| `npm test` under real Vitest | The shim approximates Vitest. A real run may reveal differences (mock hoisting, fake timers). |
++| `npm run typecheck` with the real Prisma client and Next types | Stand-ins mirror the generated Prisma shapes but are not the generated types. Expect small fixes (for example Prisma JSON input types). |
++| `next build` | Next's generated route-type checks and bundling were not exercised. |
++| `npm run test:integration` | Needs Docker. It drives the real route handlers against a real database through Prisma; the SQL half of this is covered by `verify-rls.sh`, the Prisma half is not. |
++| Real NextAuth sign-in flow | Sessions are mocked in tests. |
++| Upstash Redis and Slack alert integrations | Only the failure path (fail-open) is tested. |
++| S3 signed URLs | The signing helper is mocked in tests. |
++
++## Suggested first run
++
++```bash
++npm install
++npx prisma generate
++npm run lint:authz && npm run typecheck && npm test
++npx prisma migrate dev --name init          # or: npx prisma db push
++DATABASE_URL=<scratch superuser url> npm run verify:rls
++npm run test:integration                     # Docker required
++```
+diff --git a/middleware.ts b/middleware.ts
+new file mode 100644
+index 0000000..84eeb7a
+--- /dev/null
++++ b/middleware.ts
+@@ -0,0 +1,44 @@
++// middleware.ts  (project root)
++//
++// Edge-level gate: rejects unauthenticated calls to /api/* early and adds security headers.
++// This is DEFENSE IN DEPTH ONLY. Middleware cannot check object ownership (no DB access
++// at the edge, and CVE-2025-29927 showed middleware can be bypassed on unpatched Next.js
++// versions). Per-route withAuth + the data-access layer remain the real authorization.
++
++import { NextResponse, type NextRequest } from "next/server";
++import { getToken } from "next-auth/jwt";
++
++const PUBLIC_API = [/^\/api\/auth\//, /^\/api\/health$/];
++
++function harden(res: NextResponse) {
++  res.headers.set("X-Content-Type-Options", "nosniff");
++  res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
++  res.headers.set("X-Frame-Options", "DENY");
++  // This API serves JSON only: no scripts, styles, frames or subresources are ever needed.
++  res.headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
++  res.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
++  if (process.env.NODE_ENV === "production") {
++    res.headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
++  }
++  return res;
++}
++
++export async function middleware(req: NextRequest) {
++  const { pathname } = req.nextUrl;
++
++  if (pathname.startsWith("/api/") && !PUBLIC_API.some((r) => r.test(pathname))) {
++    const token = await getToken({ req, secret: process.env.NEXTAUTH_SECRET });
++    if (!token?.email) {
++      return harden(
++        NextResponse.json(
++          { error: { code: "unauthenticated", message: "Authentication required." } },
++          { status: 401, headers: { "Cache-Control": "no-store", "WWW-Authenticate": "Bearer" } }
++        )
++      );
++    }
++  }
++
++  return harden(NextResponse.next());
++}
++
++export const config = { matcher: ["/api/:path*"] };
+diff --git a/next.config.mjs b/next.config.mjs
+new file mode 100644
+index 0000000..1480431
+--- /dev/null
++++ b/next.config.mjs
+@@ -0,0 +1,7 @@
++/** @type {import('next').NextConfig} */
++const nextConfig = {
++  poweredByHeader: false, // don't advertise the framework
++  reactStrictMode: true,
++};
++
++export default nextConfig;
+diff --git a/prisma/app-role.sql b/prisma/app-role.sql
+new file mode 100644
+index 0000000..c7606ea
+--- /dev/null
++++ b/prisma/app-role.sql
+@@ -0,0 +1,27 @@
++-- ============================================================================
++-- Least-privilege application role.
++--
++-- Run migrations as the table owner / admin role; run the app as app_user.
++-- app_user is NOT a superuser and has NOBYPASSRLS, so prisma/rls.sql applies to it.
++--
++-- Change the password immediately (ALTER ROLE app_user PASSWORD '...') and use it in DATABASE_URL.
++-- ============================================================================
++
++DO $$
++BEGIN
++  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
++    CREATE ROLE app_user LOGIN PASSWORD 'change-me'
++      NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
++  END IF;
++END
++$$;
++
++GRANT USAGE ON SCHEMA public TO app_user;
++GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
++GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_user;
++
++ALTER DEFAULT PRIVILEGES IN SCHEMA public
++  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;
++
++-- The audit trail is append-only for the application: a compromised app can't rewrite history.
++REVOKE UPDATE, DELETE ON "AuditLog" FROM app_user;
+diff --git a/prisma/rls.sql b/prisma/rls.sql
+new file mode 100644
+index 0000000..56e6367
+--- /dev/null
++++ b/prisma/rls.sql
+@@ -0,0 +1,82 @@
++-- ============================================================================
++-- Postgres Row-Level Security for "Candidate"
++--
++-- The database enforces ownership even if a future route forgets scopeCandidates().
++-- Apply AFTER the tables exist (prisma migrate / db push), and run prisma/app-role.sql so the
++-- application connects as a role that is subject to these policies.
++--
++-- The app sets the actor per transaction (lib/db-actor.ts):
++--   SELECT set_config('app.user_id', '<uuid>', true), set_config('app.role', 'USER', true);
++-- If those settings are missing, every comparison is NULL/false: the policies FAIL CLOSED.
++--
++-- Roles: ADMIN sees everything; owners see their own rows; RECRUITER sees rows they are
++-- assigned to via "CandidateRecruiter". The app must connect as a non-superuser role
++-- WITHOUT BYPASSRLS (superusers and BYPASSRLS roles skip every policy).
++-- ============================================================================
++
++ALTER TABLE "Candidate" ENABLE ROW LEVEL SECURITY;
++ALTER TABLE "Candidate" FORCE ROW LEVEL SECURITY;  -- applies to the table owner too
++
++-- Idempotent re-runs
++DROP POLICY IF EXISTS candidate_select ON "Candidate";
++DROP POLICY IF EXISTS candidate_insert ON "Candidate";
++DROP POLICY IF EXISTS candidate_update ON "Candidate";
++DROP POLICY IF EXISTS candidate_delete ON "Candidate";
++
++CREATE POLICY candidate_select ON "Candidate"
++  FOR SELECT
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  );
++
++CREATE POLICY candidate_insert ON "Candidate"
++  FOR INSERT
++  WITH CHECK (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++  );
++
++-- Recruiters may update candidates they are assigned to (the app limits which columns, see lib/policy.ts).
++CREATE POLICY candidate_update ON "Candidate"
++  FOR UPDATE
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  )
++  WITH CHECK (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++    OR (
++      current_setting('app.role', true) = 'RECRUITER'
++      AND EXISTS (
++        SELECT 1 FROM "CandidateRecruiter" cr
++        WHERE cr."candidateId" = "Candidate"."id"
++          AND cr."userId"::text = current_setting('app.user_id', true)
++      )
++    )
++  );
++
++-- Only owners and admins may delete.
++CREATE POLICY candidate_delete ON "Candidate"
++  FOR DELETE
++  USING (
++    current_setting('app.role', true) = 'ADMIN'
++    OR "ownerId"::text = current_setting('app.user_id', true)
++  );
+diff --git a/scripts/check-route-tests.mjs b/scripts/check-route-tests.mjs
+new file mode 100755
+index 0000000..4dbbbc5
+--- /dev/null
++++ b/scripts/check-route-tests.mjs
+@@ -0,0 +1,49 @@
++#!/usr/bin/env node
++// CI guard: no API route ships without its own test file.
++//
++// Every app/api/**/route.ts must have a sibling route.test.ts (copy an existing one and write the
++// user A vs user B cases). Public routes can opt out with a justification on any line of route.ts:
++//     // authz-test-exempt: <reason>
++// Framework routes (NextAuth, health check) are exempt by path.
++
++import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
++import { join, relative, dirname } from "node:path";
++
++const ROOT = process.cwd();
++const API_DIR = join(ROOT, "app", "api");
++const EXEMPT_PATHS = [/^app\/api\/auth\//, /^app\/api\/health\//];
++
++function walk(dir) {
++  let out = [];
++  let entries = [];
++  try {
++    entries = readdirSync(dir);
++  } catch {
++    return out;
++  }
++  for (const name of entries) {
++    const p = join(dir, name);
++    if (statSync(p).isDirectory()) out = out.concat(walk(p));
++    else if (name === "route.ts" || name === "route.js") out.push(p);
++  }
++  return out;
++}
++
++const missing = [];
++for (const file of walk(API_DIR)) {
++  const rel = relative(ROOT, file).replace(/\\/g, "/");
++  if (EXEMPT_PATHS.some((re) => re.test(rel))) continue;
++  if (/authz-test-exempt:\s*\S+/.test(readFileSync(file, "utf8"))) continue;
++
++  const hasTest = ["route.test.ts", "route.test.js"].some((t) => existsSync(join(dirname(file), t)));
++  if (!hasTest) missing.push(rel);
++}
++
++if (missing.length) {
++  console.error("Route test coverage check failed. These routes have no sibling route.test.ts:\n");
++  for (const f of missing) console.error("  - " + f);
++  console.error("\nAdd tests (unauthenticated -> 401, other user's id -> 403, malformed id -> 400), or mark a public route with `// authz-test-exempt: <reason>`.");
++  process.exit(1);
++}
++
++console.log("Route test coverage check passed: every protected route has a test file.");
+diff --git a/scripts/check-unscoped-queries.mjs b/scripts/check-unscoped-queries.mjs
+new file mode 100755
+index 0000000..7930533
+--- /dev/null
++++ b/scripts/check-unscoped-queries.mjs
+@@ -0,0 +1,92 @@
++#!/usr/bin/env node
++// CI guard against BOLA regressions.
++//
++// Flags Prisma calls on user-owned models that are not tied to an authorization scope:
++//   1. findUnique / update / delete by id: they cannot be scoped, so they are banned outright.
++//   2. findFirst / findMany / updateMany / deleteMany / count / aggregate whose call text
++//      (next ~400 chars) does not mention a scope helper (scope<Model>()).
++//
++// It is a heuristic lint, not a proof: keep the two-user tests as the source of truth.
++// Add models to OWNED_MODELS as you add them. To allow an audited exception, put
++// `// authz-ok: <reason>` on the line above the call.
++
++import { readdirSync, readFileSync, statSync } from "node:fs";
++import { join, relative } from "node:path";
++
++const ROOT = process.cwd();
++const SCAN_DIRS = ["app", "lib"];
++const OWNED_MODELS = ["candidate", "candidateRecruiter"];
++const BANNED = ["findUnique", "findUniqueOrThrow", "update", "delete", "upsert"];
++const NEEDS_SCOPE = ["findFirst", "findFirstOrThrow", "findMany", "updateMany", "deleteMany", "count", "aggregate", "groupBy"];
++const IGNORE_FILE = /(\.test\.|\.spec\.)/;
++const SCOPE_RE = /\bscope[A-Z]\w*\s*\(/;
++
++function walk(dir) {
++  let out = [];
++  let entries = [];
++  try {
++    entries = readdirSync(dir);
++  } catch {
++    return out;
++  }
++  for (const name of entries) {
++    const p = join(dir, name);
++    const s = statSync(p);
++    if (s.isDirectory()) out = out.concat(walk(p));
++    else if (/\.(ts|tsx|js|mjs)$/.test(name) && !IGNORE_FILE.test(name)) out.push(p);
++  }
++  return out;
++}
++
++// Blank out comments (keeping newlines and length) so example code in comments isn't linted.
++function stripComments(text) {
++  const blank = (s) => s.replace(/[^\n]/g, " ");
++  return text
++    .replace(/\/\*[\s\S]*?\*\//g, blank)
++    .replace(/(^|[^:])(\/\/[^\n]*)/g, (_, pre, c) => pre + blank(c));
++}
++
++const models = OWNED_MODELS.join("|");
++// Matches prisma.<model>.<method>( as well as tx.<model>... / db.<model>... (transaction clients).
++const callRe = new RegExp(`\\b(?:prisma|tx|db)\\.(${models})\\.(\\w+)\\s*\\(`, "g");
++const findings = [];
++
++for (const dir of SCAN_DIRS) {
++  for (const file of walk(join(ROOT, dir))) {
++    const raw = readFileSync(file, "utf8");
++    const lines = raw.split("\n"); // original lines, so `// authz-ok:` markers stay visible
++    const src = stripComments(raw); // same length/line numbers, comments blanked out
++    const rel = relative(ROOT, file).replace(/\\/g, "/");
++
++    // Architecture rule: app/ (routes, pages, server actions) must go through lib/dal, never prisma directly.
++    if (rel.startsWith("app/") && /from\s+["']@\/lib\/prisma["']/.test(src)) {
++      findings.push(`${rel}  imports @/lib/prisma directly; call a function from lib/dal instead`);
++    }
++
++    let m;
++    while ((m = callRe.exec(src)) !== null) {
++      const [, model, method] = m;
++      const lineNo = src.slice(0, m.index).split("\n").length;
++      const prevLine = lines[lineNo - 2] ?? "";
++      if (/authz-ok:/.test(prevLine)) continue;
++
++      if (BANNED.includes(method)) {
++        findings.push(`${relative(ROOT, file)}:${lineNo}  prisma.${model}.${method}() cannot be scoped; use ${method === "update" ? "updateMany" : method === "delete" ? "deleteMany" : "findFirst"} with scope<Model>()`);
++      } else if (NEEDS_SCOPE.includes(method)) {
++        const window = src.slice(m.index, m.index + 400);
++        if (!SCOPE_RE.test(window)) {
++          findings.push(`${relative(ROOT, file)}:${lineNo}  prisma.${model}.${method}() has no scope<Model>() in its where clause`);
++        }
++      }
++    }
++  }
++}
++
++if (findings.length) {
++  console.error("Authorization lint failed:\n");
++  for (const f of findings) console.error("  - " + f);
++  console.error("\nFix the query, or add `// authz-ok: <reason>` on the line above after review.");
++  process.exit(1);
++}
++
++console.log("Authorization lint passed: no unscoped queries on owned models.");
+diff --git a/scripts/purge-stale-candidates.mjs b/scripts/purge-stale-candidates.mjs
+new file mode 100755
+index 0000000..8597b1a
+--- /dev/null
++++ b/scripts/purge-stale-candidates.mjs
+@@ -0,0 +1,43 @@
++#!/usr/bin/env node
++// Data-retention job: delete REJECTED candidates not updated for RETENTION_DAYS (default 365).
++//
++//   node scripts/purge-stale-candidates.mjs --dry-run     # count only
++//   node scripts/purge-stale-candidates.mjs               # delete
++//
++// Run it on a schedule (cron / GitHub Actions / your platform's scheduler).
++//
++// IMPORTANT:
++//  - Row-level security applies to the normal app role, which would see no rows here. Set
++//    MAINTENANCE_DATABASE_URL to a dedicated maintenance role that is allowed to see them
++//    (e.g. the table owner), and keep that credential out of the web app's environment.
++//  - Private resume files live in object storage; deleting the row does not delete the object.
++//    Add a bucket lifecycle rule (or extend this script) so files expire with the record.
++//  - Choose the retention period with your legal/HR advisers; the default is only a placeholder.
++
++import { PrismaClient } from "@prisma/client";
++
++const days = Number(process.env.RETENTION_DAYS ?? 365);
++if (!Number.isFinite(days) || days < 1) {
++  console.error("RETENTION_DAYS must be a positive number");
++  process.exit(1);
++}
++
++const dryRun = process.argv.includes("--dry-run");
++const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
++const where = { status: "REJECTED", updatedAt: { lt: cutoff } };
++
++const prisma = new PrismaClient({
++  datasources: { db: { url: process.env.MAINTENANCE_DATABASE_URL ?? process.env.DATABASE_URL } },
++});
++
++try {
++  const count = await prisma.candidate.count({ where });
++  if (dryRun) {
++    console.log(`[dry-run] ${count} rejected candidate(s) older than ${days} days would be deleted.`);
++  } else {
++    const result = await prisma.candidate.deleteMany({ where });
++    console.log(`Deleted ${result.count} rejected candidate(s) older than ${days} days (cutoff ${cutoff.toISOString()}).`);
++  }
++} finally {
++  await prisma.$disconnect();
++}
+diff --git a/scripts/verify-rls.sh b/scripts/verify-rls.sh
+new file mode 100755
+index 0000000..8981ac6
+--- /dev/null
++++ b/scripts/verify-rls.sh
+@@ -0,0 +1,108 @@
++#!/usr/bin/env bash
++# Verifies prisma/app-role.sql + prisma/rls.sql against a REAL Postgres, using only `psql`.
++# No Docker, no Node. It proves the database itself enforces ownership, independent of app code.
++#
++#   1. Point DATABASE_URL at a SCRATCH database where you are a superuser/owner
++#      (this script TRUNCATES the app tables and creates the app_user role).
++#   2. Apply the schema first:   npx prisma db push --skip-generate
++#   3. Run:                      DATABASE_URL=postgresql://... bash scripts/verify-rls.sh
++#
++# Exit code 0 = every check passed.
++
++set -u
++export PGOPTIONS="${PGOPTIONS:-} -c client_min_messages=warning"   # hide "policy does not exist" notices, keep real errors
++: "${DATABASE_URL:?set DATABASE_URL to a scratch Postgres database (superuser)}"
++cd "$(dirname "$0")/.."
++
++SU=(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tAq)
++
++A=11111111-1111-4111-8111-111111111111   # candidate user A
++B=22222222-2222-4222-8222-222222222222   # candidate user B
++R=33333333-3333-4333-8333-333333333333   # recruiter assigned to B's candidate only
++ADM=44444444-4444-4444-8444-444444444444 # admin
++CA=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa  # A's candidate
++CB=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb  # B's candidate
++
++echo "== applying role + policies (as shipped) =="
++"${SU[@]}" -f prisma/app-role.sql || { echo "FATAL: prisma/app-role.sql failed to apply"; exit 2; }
++"${SU[@]}" -f prisma/rls.sql      || { echo "FATAL: prisma/rls.sql failed to apply"; exit 2; }
++
++"${SU[@]}" <<SQL
++TRUNCATE "AuditLog", "CandidateRecruiter", "Candidate", "User" CASCADE;
++INSERT INTO "User"(id,email,role) VALUES
++  ('$A','a@x.com','USER'),('$B','b@x.com','USER'),('$R','r@x.com','RECRUITER'),('$ADM','adm@x.com','ADMIN');
++INSERT INTO "Candidate"(id,"ownerId","fullName",email,"updatedAt") VALUES
++  ('$CA','$A','Asha','a@x.com',now()),('$CB','$B','Bharat','b@x.com',now());
++INSERT INTO "CandidateRecruiter"("candidateId","userId") VALUES ('$CB','$R');
++SQL
++
++pass=0; fail=0
++check() { # check <name> <actual> <expected>
++  if [ "$2" = "$3" ]; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1   (expected '$3', got '$2')"; fail=$((fail+1)); fi
++}
++
++# Runs SQL as app_user with the given actor, inside one transaction that is never committed.
++# Prints only the output of the final statement.
++as_actor() { # as_actor <user_id> <role> <sql>
++  "${SU[@]}" 2>&1 <<SQL | tail -1
++BEGIN;
++SET LOCAL ROLE app_user;
++SELECT set_config('app.user_id','$1',true), set_config('app.role','$2',true) \g /dev/null
++$3
++SQL
++}
++# Same, but returns 1 line of text if the statement was rejected by RLS / privileges.
++rejected() { # rejected <user_id> <role> <sql>
++  "${SU[@]}" 2>&1 <<SQL | grep -oE 'row-level security|permission denied' | head -1
++BEGIN;
++SET LOCAL ROLE app_user;
++SELECT set_config('app.user_id','$1',true), set_config('app.role','$2',true) \g /dev/null
++$3
++SQL
++}
++count() { as_actor "$1" "$2" "select count(*) from \"Candidate\" $3;"; }
++
++echo "== role hardening =="
++check "app_user is not superuser and not BYPASSRLS" \
++  "$("${SU[@]}" -c "select rolsuper::text||rolbypassrls::text from pg_roles where rolname='app_user'")" "falsefalse"
++
++echo "== fail closed =="
++check "no actor set -> sees 0 rows" \
++  "$("${SU[@]}" 2>&1 <<SQL | tail -1
++BEGIN; SET LOCAL ROLE app_user;
++select count(*) from "Candidate";
++SQL
++)" "0"
++
++echo "== USER A (owner) =="
++check "A sees only own row"                       "$(as_actor $A USER "select string_agg(id,',') from \"Candidate\";")" "$CA"
++check "A cannot SELECT B's row by id"             "$(count $A USER "where id='$CB'")" "0"
++check "A UPDATE on B's row touches 0 rows"        "$(as_actor $A USER "with u as (update \"Candidate\" set \"fullName\"='pwned' where id='$CB' returning 1) select count(*) from u;")" "0"
++check "A DELETE on B's row touches 0 rows"        "$(as_actor $A USER "with d as (delete from \"Candidate\" where id='$CB' returning 1) select count(*) from d;")" "0"
++check "A cannot INSERT a row owned by B"          "$(rejected $A USER "INSERT INTO \"Candidate\"(id,\"ownerId\",\"fullName\",email,\"updatedAt\") VALUES ('x1','$B','x','x',now());")" "row-level security"
++check "A can INSERT a row owned by A"             "$(as_actor $A USER "with i as (insert into \"Candidate\"(id,\"ownerId\",\"fullName\",email,\"updatedAt\") values ('own1','$A','n','n',now()) returning 1) select count(*) from i;")" "1"
++check "A cannot hand own row to B (WITH CHECK)"   "$(rejected $A USER "UPDATE \"Candidate\" SET \"ownerId\"='$B' WHERE id='$CA';")" "row-level security"
++
++echo "== RECRUITER (assigned to B's candidate only) =="
++check "recruiter sees only the assigned candidate" "$(as_actor $R RECRUITER "select string_agg(id,',') from \"Candidate\";")" "$CB"
++check "recruiter cannot see A's candidate"         "$(count $R RECRUITER "where id='$CA'")" "0"
++check "recruiter can update assigned candidate"    "$(as_actor $R RECRUITER "with u as (update \"Candidate\" set status='SCREENING' where id='$CB' returning 1) select count(*) from u;")" "1"
++check "recruiter cannot update unassigned one"     "$(as_actor $R RECRUITER "with u as (update \"Candidate\" set status='OFFER' where id='$CA' returning 1) select count(*) from u;")" "0"
++check "recruiter cannot delete assigned candidate" "$(as_actor $R RECRUITER "with d as (delete from \"Candidate\" where id='$CB' returning 1) select count(*) from d;")" "0"
++check "RECRUITER claim without assignment sees nothing" "$(count $B RECRUITER "where id='$CA'")" "0"
++
++echo "== ADMIN and forged roles =="
++check "admin sees every row"                       "$(count $ADM ADMIN "")" "2"
++check "forged lowercase role 'admin' gets nothing" "$(count $A admin "where id='$CB'")" "0"
++
++echo "== append-only audit trail =="
++check "app_user can INSERT audit rows"  "$(as_actor $A USER "with i as (insert into \"AuditLog\"(id,event,\"requestId\") values ('al1','t','r1') returning 1) select count(*) from i;")" "1"
++check "app_user cannot UPDATE audit rows" "$(rejected $A USER "update \"AuditLog\" set event='x';")" "permission denied"
++check "app_user cannot DELETE audit rows" "$(rejected $A USER "delete from \"AuditLog\";")" "permission denied"
++
++echo "== ground truth (superuser view) =="
++check "B's row is untouched after all of A's attempts" "$("${SU[@]}" -c "select \"fullName\" from \"Candidate\" where id='$CB'")" "Bharat"
++
++echo
++echo "passed=$pass failed=$fail"
++[ "$fail" -eq 0 ]
+diff --git a/tsconfig.json b/tsconfig.json
+new file mode 100644
+index 0000000..25a72b4
+--- /dev/null
++++ b/tsconfig.json
+@@ -0,0 +1,21 @@
++{
++  "compilerOptions": {
++    "target": "ES2022",
++    "lib": ["dom", "dom.iterable", "esnext"],
++    "allowJs": false,
++    "skipLibCheck": true,
++    "strict": true,
++    "noEmit": true,
++    "esModuleInterop": true,
++    "module": "esnext",
++    "moduleResolution": "bundler",
++    "resolveJsonModule": true,
++    "isolatedModules": true,
++    "jsx": "preserve",
++    "incremental": true,
++    "plugins": [{ "name": "next" }],
++    "paths": { "@/*": ["./*"] }
++  },
++  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
++  "exclude": ["node_modules"]
++}
+-- 
+2.43.0
+

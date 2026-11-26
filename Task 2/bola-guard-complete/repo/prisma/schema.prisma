@@ -1,0 +1,80 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  RECRUITER
+  ADMIN
+}
+
+enum CandidateStatus {
+  NEW
+  SCREENING
+  INTERVIEW
+  OFFER
+  REJECTED
+}
+
+model User {
+  id         String   @id @default(uuid())
+  email      String   @unique
+  role       Role     @default(USER)
+  disabled   Boolean  @default(false) // flip to true to cut access immediately
+  createdAt  DateTime @default(now())
+
+  candidates  Candidate[]
+  assignments CandidateRecruiter[]
+}
+
+model Candidate {
+  id        String          @id @default(uuid()) // unguessable ids: defense in depth, not authorization
+  ownerId   String
+  owner     User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  fullName  String
+  email     String
+  phone     String?
+  resumeKey String? // private storage key: never serialized to clients
+  recruiterNotes String? // AES-GCM ciphertext (lib/crypto.ts); only recruiters/admins can read it
+  status    CandidateStatus @default(NEW)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  recruiters CandidateRecruiter[]
+
+  @@index([ownerId])
+  @@index([ownerId, status])
+}
+
+// Recruiters only see candidates they are assigned to.
+model CandidateRecruiter {
+  candidateId String
+  userId      String
+  candidate   Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([candidateId, userId])
+  @@index([userId])
+}
+
+// Append-only security trail (app_user may INSERT but not UPDATE/DELETE, see prisma/app-role.sql).
+// No foreign keys on purpose: history must survive deletion of users and candidates.
+model AuditLog {
+  id         String   @id @default(uuid())
+  at         DateTime @default(now())
+  event      String
+  requestId  String
+  actorId    String?
+  resource   String?
+  resourceId String?
+  action     String?
+  meta       Json?
+
+  @@index([actorId, at])
+  @@index([event, at])
+}
