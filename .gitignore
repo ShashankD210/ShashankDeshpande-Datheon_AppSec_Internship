@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output
+.next/
+**/.next/
+dist/
+build/
+*.tsbuildinfo
+next-env.d.ts
+
+# Generated artifacts
+public/openapi.yaml
+
+# Secrets / env
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+**/!.env.example
+
+# Logs & runtime
+*.log
+**/logs/*.log
+server.log
+
+# Test / coverage
+coverage/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Archives (local build artifacts)
+*.tar.gz

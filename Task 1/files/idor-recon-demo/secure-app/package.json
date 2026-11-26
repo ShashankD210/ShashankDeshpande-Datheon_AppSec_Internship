@@ -1,0 +1,20 @@
+{
+  "name": "idor-fixed-demo",
+  "version": "1.0.0",
+  "description": "Fixed version of the IDOR demo app: authentication + object-level authorization.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "jest"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "express-rate-limit": "^8.7.5",
+    "uuid": "^9.0.1"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0"
+  },
+  "license": "MIT"
+}

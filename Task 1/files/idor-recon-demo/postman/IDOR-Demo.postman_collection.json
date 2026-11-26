@@ -1,0 +1,126 @@
+{
+  "info": {
+    "name": "IDOR Recon Demo",
+    "description": "Manual black-box testing requests for the vulnerable-app and secure-app in this repo. Import into Postman and set the {{baseUrl}} variable (http://localhost:3000 for vulnerable, http://localhost:3001 for fixed).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3000" },
+    { "key": "targetUserId", "value": "104" },
+    { "key": "wrongToken", "value": "token-101" },
+    { "key": "rightToken", "value": "token-104" },
+    {
+      "key": "publicId",
+      "value": "",
+      "description": "UUIDs are generated fresh each server start. Run request 3 against the fixed app first and copy `publicId` from the response into this variable before using requests 5-7."
+    }
+  ],
+  "item": [
+    {
+      "name": "1 - No auth, guess userId",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/dashboard?userId={{targetUserId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "dashboard"],
+          "query": [{ "key": "userId", "value": "{{targetUserId}}" }]
+        },
+        "description": "On the vulnerable app this returns 200 with full PII. On the fixed app it should return 401."
+      }
+    },
+    {
+      "name": "2 - Authenticated as a different user",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{wrongToken}}" }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/dashboard?userId={{targetUserId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "dashboard"],
+          "query": [{ "key": "userId", "value": "{{targetUserId}}" }]
+        },
+        "description": "Only meaningful against the fixed app (port 3001). Should return 403 — logged in is not the same as authorized."
+      }
+    },
+    {
+      "name": "3 - Authenticated as the record owner",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{rightToken}}" }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/dashboard?userId={{targetUserId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "dashboard"],
+          "query": [{ "key": "userId", "value": "{{targetUserId}}" }]
+        },
+        "description": "Against the fixed app (port 3001), this should succeed with 200."
+      }
+    },
+    {
+      "name": "4 - Lookup by appId instead of userId",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/dashboard?appId=DT-2026-003",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "dashboard"],
+          "query": [{ "key": "appId", "value": "DT-2026-003" }]
+        },
+        "description": "Confirms the same bug/fix is consistent across both identifier types the API accepts."
+      }
+    },
+    {
+      "name": "5 - v2 (UUID route) - no auth",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v2/dashboard?publicId={{publicId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v2", "dashboard"],
+          "query": [{ "key": "publicId", "value": "{{publicId}}" }]
+        },
+        "description": "Only meaningful against the fixed app (port 3001) — the vulnerable app has no v2 route. Set the {{publicId}} collection variable first (see its description). Should return 401 — a non-guessable ID is not a substitute for authentication."
+      }
+    },
+    {
+      "name": "6 - v2 (UUID route) - wrong owner",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{wrongToken}}" }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v2/dashboard?publicId={{publicId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v2", "dashboard"],
+          "query": [{ "key": "publicId", "value": "{{publicId}}" }]
+        },
+        "description": "Should return 403 — authenticated but not the owner, even with the correct UUID."
+      }
+    },
+    {
+      "name": "7 - v2 (UUID route) - correct owner",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{rightToken}}" }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/api/v2/dashboard?publicId={{publicId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v2", "dashboard"],
+          "query": [{ "key": "publicId", "value": "{{publicId}}" }]
+        },
+        "description": "Should return 200. Run request 3 first and copy its `publicId` field into the {{publicId}} collection variable to make this (and requests 5-6) work."
+      }
+    }
+  ]
+}

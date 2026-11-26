@@ -1,0 +1,39 @@
+# Local/staging stack: app + Redis. TLS must be terminated in front (cookies are Secure),
+# e.g. by Caddy/nginx/Traefik or your cloud load balancer.
+#
+#   cp .env.example .env   # set SESSION_SECRET and REDIS_PASSWORD
+#   docker compose up --build
+services:
+  app:
+    build: .
+    ports:
+      - '127.0.0.1:3000:3000' # bind to localhost; expose publicly only via your TLS proxy
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env}
+      APP_ORIGIN: ${APP_ORIGIN:?set APP_ORIGIN in .env}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--requirepass', '${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}', '--appendonly', 'yes']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli -a "$$REDIS_PASSWORD" ping | grep PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    # No published port: only the app can reach Redis, over the private compose network.
+
+volumes:
+  redis-data:

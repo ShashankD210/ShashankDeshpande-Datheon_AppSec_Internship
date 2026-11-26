@@ -1,0 +1,13 @@
+{
+  "name": "idor-vulnerable-demo",
+  "version": "1.0.0",
+  "description": "Intentionally vulnerable demo app for teaching IDOR / broken access control. Do not deploy publicly.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,26 @@
+extends: ["spectral:oas"]
+rules:
+  no-raw-pii-property-names:
+    description: Public schemas must not declare raw PII fields (use masked, non-PII names).
+    severity: error
+    given: "$..properties.*~"
+    then:
+      function: pattern
+      functionOptions:
+        notMatch: "/^(ssn|nationalId|dob|dateOfBirth|address|addressLine|password|token|secret|apiKey|internalNotes)$/i"
+  response-objects-closed:
+    description: Component object schemas must set additionalProperties false (blocks accidental field leakage).
+    severity: error
+    given: "$.components.schemas[?(@.type=='object')]"
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [additionalProperties]
+          properties: { additionalProperties: { const: false } }
+  path-params-must-be-patterned:
+    description: Path parameters must declare a pattern (input validation contract).
+    severity: warn
+    given: "$.paths..parameters[?(@.in=='path')].schema"
+    then: { field: pattern, function: truthy }

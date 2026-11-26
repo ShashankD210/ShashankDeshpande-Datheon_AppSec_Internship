@@ -1,0 +1,11 @@
+# ZAP rule actions. Format: <rule id><TAB><FAIL|WARN|IGNORE><TAB><name>
+# Workflow runs ZAP with -I: WARN never fails the job; only FAIL does.
+10038	FAIL	Content Security Policy Header Not Set
+10020	FAIL	Missing Anti-clickjacking Header
+10021	FAIL	X-Content-Type-Options Header Missing
+10037	FAIL	Server Leaks Information via X-Powered-By
+10035	IGNORE	HSTS is only evaluated over HTTPS; enforced by scripts/verify-headers.sh
+10049	IGNORE	Storable and Cacheable Content; no-store verified in scripts/verify-headers.sh
+10027	IGNORE	Suspicious Comments: informational, comes from Next.js framework chunks
+10109	IGNORE	Modern Web Application: informational
+10104	IGNORE	User Agent Fuzzer: informational

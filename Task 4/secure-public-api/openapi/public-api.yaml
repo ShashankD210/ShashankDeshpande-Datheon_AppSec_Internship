@@ -1,0 +1,82 @@
+openapi: 3.0.3
+info:
+  title: Public Lookup API
+  version: 1.0.0
+  description: Unauthenticated lookup endpoints. All personal data is masked server-side before leaving the service.
+  contact: { name: Security Team, email: security@example.com }
+servers: [{ url: http://localhost:3000 }]
+tags:
+  - { name: Certificates, description: Certificate verification }
+  - { name: Orders, description: Order tracking }
+paths:
+  /api/public/certificates/{code}:
+    get:
+      operationId: verifyCertificate
+      tags: [Certificates]
+      description: Returns validity and masked holder details for a certificate code. Unknown and malformed codes return an identical 404.
+      summary: Verify a certificate (masked data only)
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string, pattern: '^CERT-\d{4}-\d{4,8}$', example: CERT-2025-0001 } }
+      responses:
+        "200":
+          description: Certificate found
+          content: { application/json: { schema: { $ref: "#/components/schemas/PublicCertificate" } } }
+        "404": { description: Not found, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { description: Rate limited, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/public/orders/{trackingId}:
+    get:
+      operationId: trackOrder
+      tags: [Orders]
+      description: Returns shipment status and masked recipient details. Unknown and malformed IDs return an identical 404.
+      summary: Track an order (masked data only)
+      parameters:
+        - { name: trackingId, in: path, required: true, schema: { type: string, pattern: '^TRK-[A-F0-9]{10,16}$', example: TRK-9F3A2B7C1D } }
+      responses:
+        "200":
+          description: Order found
+          content: { application/json: { schema: { $ref: "#/components/schemas/PublicOrder" } } }
+        "404": { description: Not found, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { description: Rate limited, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+components:
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties: { error: { type: string, example: not_found } }
+    Contact:
+      type: object
+      additionalProperties: false
+      properties:
+        email: { type: string, example: j***e@example.com }
+        phone: { type: string, example: "******3210" }
+    PublicCertificate:
+      type: object
+      additionalProperties: false
+      required: [valid, status, holder, contact, programme, issuedAt]
+      properties:
+        valid: { type: boolean }
+        status: { type: string, enum: [valid, revoked] }
+        holder: { type: string, example: J*** M*** D*** }
+        contact: { $ref: "#/components/schemas/Contact" }
+        programme: { type: string }
+        issuedAt: { type: string, format: date }
+    PublicOrder:
+      type: object
+      additionalProperties: false
+      required: [trackingId, status, updatedAt, recipient, destination]
+      properties:
+        trackingId: { type: string }
+        status: { type: string, enum: [processing, shipped, out_for_delivery, delivered] }
+        updatedAt: { type: string, format: date-time }
+        recipient:
+          type: object
+          additionalProperties: false
+          properties:
+            name: { type: string }
+            email: { type: string }
+            phone: { type: string }
+        destination:
+          type: object
+          additionalProperties: false
+          properties: { postcode: { type: string, example: "40***" } }

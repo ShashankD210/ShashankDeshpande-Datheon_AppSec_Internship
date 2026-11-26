@@ -1,0 +1,46 @@
+{
+  "name": "secure-session-reference",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cookie-based session security reference: signed HttpOnly cookies, rotating refresh tokens with reuse detection, Redis-backed sliding-window rate limiting",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "audit:prod": "npm audit --omit=dev --audit-level=high",
+    "demo": "node demo/rate-limit-demo.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "jsonwebtoken": "^9.0.3"
+  },
+  "optionalDependencies": {
+    "@upstash/redis": "^1.41.1",
+    "ioredis": "^5.4.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "session",
+    "jwt",
+    "cookies",
+    "csrf",
+    "xss",
+    "rate-limiting",
+    "redis",
+    "express",
+    "authentication"
+  ],
+  "files": [
+    "src",
+    "client",
+    "examples",
+    "demo",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "src/index.js"
+}
