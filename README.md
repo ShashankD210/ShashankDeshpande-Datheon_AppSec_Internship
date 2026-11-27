@@ -118,12 +118,26 @@ All four tasks were installed, built, and verified in the environment above:
 | 3 | node --test + demo | ✅ 33 pass, 0 fail |
 | 4 | eslint, tsc, Vitest, next build | ✅ 10/10, build OK |
 
+## Dependency audit
+
+Production-dependency audit (`npm audit --omit=dev`) after remediation:
+
+| Task | Vulnerabilities | Action taken |
+|------|-----------------|--------------|
+| 1 (secure-app) | 0 | Upgraded `uuid` 9 → 11 (clears GHSA-w5hq buffer-bounds moderate) |
+| 2 (BOLA repo) | 2 high | `npm audit fix` cleared 5 (deepmerge-ts/effect/prisma chain); remaining need breaking majors |
+| 3 (session) | 0 | — |
+| 4 (public API) | 0 | — |
+| vuln-app (intentional) | 0 | — |
+
+**Recommended follow-ups (breaking — not applied):** Task 2 still has 2 high advisories that
+require major upgrades — `postcss` (via `next` 15 → 16) and `zod` 3 → 4. Schedule these as a
+deliberate, tested migration rather than an in-place bump.
+
 ## Notes
 
 - `node_modules/`, `.next/`, logs, `.env` secrets, and generated artifacts are git-ignored.
 - Task 2 is committed both as the browsable `bola-guard-complete/` tree and as `bola-guard-complete.zip`.
-- Dependency audit: Tasks 3 & 4 report 0 vulnerabilities; Task 2 reports transitive dev/build
-  advisories only (no `audit fix --force` applied, to avoid breaking changes).
 
 ## License
 
